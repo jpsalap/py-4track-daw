@@ -2,6 +2,8 @@
 
 A desktop 4-track multitrack recorder, real-time DSP mixer, and DAW-style arrange workstation built in Python with **PySide6 (Qt 6)** and **PyAudio**. Originally written in 2019 as a Tkinter prototype (preserved on the Tkinter branch), the codebase was re-architected into a 64-bit floating-point thread-safe audio engine with an optional native C DSP accelerator and migrated to a modern **Qt 6** interface featuring 30 FPS anti-aliased `QPainter` metering, Retina cached waveforms, drag-and-drop WAV loading, dynamic timeline zoom, and switchable **Studio Dark (Qt 6)** and **Classic Blue (v1.3)** themes.
 
+![Mini-DAW Studio Dark Console](docs/screenshot.png)
+
 ---
 
 ## Architecture Evolution
