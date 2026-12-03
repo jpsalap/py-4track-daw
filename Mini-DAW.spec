@@ -2,11 +2,15 @@
 import os
 import sys
 
-_portaudio_candidates = [
+_portaudio_candidates = []
+_pa_prefix = os.environ.get("PORTAUDIO_PREFIX", "").strip()
+if _pa_prefix:
+    _portaudio_candidates.append(os.path.join(_pa_prefix, "lib", "libportaudio.dylib"))
+_portaudio_candidates.extend([
     os.path.join(sys.prefix, "lib", "libportaudio.dylib"),
     "/opt/homebrew/opt/portaudio/lib/libportaudio.dylib",
     "/usr/local/opt/portaudio/lib/libportaudio.dylib",
-]
+])
 extra_binaries = []
 for _candidate in _portaudio_candidates:
     if os.path.exists(_candidate):
@@ -113,6 +117,7 @@ app = BUNDLE(
         "CFBundleDisplayName": "Mini-DAW",
         "CFBundleShortVersionString": "2.0.1",
         "CFBundleVersion": "2.0.1",
+        "LSMinimumSystemVersion": "13.0",
         "NSHighResolutionCapable": True,
         "NSMicrophoneUsageDescription": "Mini-DAW needs microphone access to record audio tracks.",
     },
