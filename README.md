@@ -1,5 +1,10 @@
 # 4-Channel Python Audio Mixer & Multitrack Recorder
 
+[![Try Live Web Demo](https://img.shields.io/badge/Try_Live_Web_Demo-WASM_AudioWorklet-246e4c?style=for-the-badge&logo=webassembly&logoColor=white)](https://jpsalap.github.io/py-4track-daw/)
+[![Download macOS App](https://img.shields.io/badge/Download-macOS_App_(arm64_%2F_x86__64)-245994?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/jpsalap/py-4track-daw/releases/latest)
+
+> **Try it in your browser before downloading:** [**Launch Mini-DAW Web Demo →**](https://jpsalap.github.io/py-4track-daw/) — runs the exact `dsp_accel.c` C99 engine compiled to WebAssembly (`AudioWorklet` + offline WAV bounce Web Worker) with a pre-loaded 4-track demo mix and drag-and-drop audio support.
+
 A desktop 4-track multitrack recorder, real-time DSP mixer, and DAW-style arrange workstation built in Python with **PySide6 (Qt 6)** and **PyAudio**. Originally written in 2019 as a Tkinter prototype (preserved on the Tkinter branch), the codebase was re-architected into a 64-bit floating-point thread-safe audio engine with an optional native C DSP accelerator and migrated to a modern **Qt 6** interface featuring 30 FPS anti-aliased `QPainter` metering, Retina cached waveforms, drag-and-drop WAV loading, dynamic timeline zoom, and switchable **Studio Dark (Qt 6)** and **Classic Blue (v1.3)** themes.
 
 ![Mini-DAW Studio Dark Console](docs/screenshot.png)
@@ -123,6 +128,12 @@ To prevent audio dropouts and GUI freezes on macOS:
 ├── Chorus.py          # Per-channel interpolated delay-line chorus & PySide6 dialog
 ├── Tremolo.py         # Per-channel continuous-phase LFO tremolo & PySide6 dialog
 ├── Delay.py           # Per-channel ring-buffer delay with tail ring-out & PySide6 dialog
+├── MasterLimiter.py   # Stereo-linked zero-latency Master Bus brickwall limiter
+├── dsp_accel.c        # Shared C99 DSP kernels (compiled to .dylib for desktop & .wasm for web)
+├── dsp_accel.py       # 3-tier desktop DSP loader (C -> NumPy -> Pure Python)
+├── wav_io.py          # Universal stdlib WAV reader/writer (8/16/24/32i PCM & 32/64f Float)
+├── themes.py          # Studio Dark (Qt 6) & Classic Blue (v1.3) theme definitions
+├── web/               # Static WASM + AudioWorklet interactive web demo (GitHub Pages)
 ├── requirements.txt   # Python dependencies (PySide6-Essentials, pyaudio)
 └── Mini-DAW.spec      # PyInstaller macOS .app bundle specification
 ```
