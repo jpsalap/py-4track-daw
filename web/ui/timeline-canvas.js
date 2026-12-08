@@ -1,0 +1,463 @@
+/**
+ * HiDPI Canvas 4-Track Peak + RMS Waveform Arrange View
+ * Matches Mini-DAW desktop WaveformTimeline:
+ *  - Dynamic time ruler + vertical grid
+ *  - Color-coded 4 track lanes (CH 1..4) with Peak outer fill + bright RMS inner core
+ *  - Mute / Solo region dimming
+ *  - Click & drag playhead scrubbing + mint-white playhead needle
+ *  - Mouse-wheel horizontal zoom (1x..50x) + vertical amplitude zoom (0.5x..4.0x)
+ *  - Drag-and-drop audio files onto any specific track lane
+ */
+
+export const TRACK_ACCENTS = ['#4da3ff', '#48d18a', '#f5c542', '#a375ff'];
+const TRACK_FILL_RMS = ['#8ac5ff', '#80ebb4', '#ffe184', '#c9adff'];
+const HEADER_W = 58;
+const RULER_H = 22;
+
+export function formatTimecode(seconds) {
+  const s = Math.max(0, Math.floor(seconds || 0));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
+
+function formatRulerTime(seconds, stepSec) {
+  const s = Math.max(0, seconds);
+  const m = Math.floor(s / 60);
+  const rem = s - m * 60;
+  if (stepSec < 0.1) return `${String(m).padStart(2, '0')}:${rem.toFixed(2).padStart(5, '0')}`;
+  if (stepSec < 1.0) return `${String(m).padStart(2, '0')}:${rem.toFixed(1).padStart(4, '0')}`;
+  return formatTimecode(s);
+}
+
+function chooseRulerStep(visibleSec, plotWidth) {
+  const candidates = [0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60];
+  const minPx = 68;
+  for (const step of candidates) {
+    if ((step / Math.max(visibleSec, 0.001)) * plotWidth >= minPx) return step;
+  }
+  return 60;
+}
+
+export class WaveformTimeline {
+  constructor(canvas, wrapEl, scrollInput, { onSeek, onDropFile, onZoomChange }) {
+    this.canvas = canvas;
+    this.wrapEl = wrapEl;
+    this.scrollInput = scrollInput;
+    this.ctx = canvas.getContext('2d');
+    this.onSeek = onSeek || (() => {});
+    this.onDropFile = onDropFile || (() => {});
+    this.onZoomChange = onZoomChange || (() => {});
+
+    this.tracks = [null, null, null, null];
+    this.channelFlags = [
+      { mute: false, solo: false },
+      { mute: false, solo: false },
+      { mute: false, solo: false },
+      { mute: false, solo: false },
+    ];
+    this.sessionDuration = 16.0;
+    this.playheadSec = 0.0;
+    this.hZoom = 1.0;
+    this.vZoom = 1.0;
+    this.viewStartSec = 0.0;
+    this.hoverTrack = -1;
+    this.scrubbing = false;
+
+    this._bindEvents();
+    this.resize();
+    window.addEventListener('resize', () => this.resize());
+  }
+
+  _cssVar(name, fallback) {
+    const val = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    return val || fallback;
+  }
+
+  resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const rect = this.wrapEl.getBoundingClientRect();
+    const w = Math.max(300, Math.floor(rect.width));
+    const h = Math.max(160, Math.floor(rect.height));
+    this.cssWidth = w;
+    this.cssHeight = h;
+    this.canvas.width = Math.floor(w * dpr);
+    this.canvas.height = Math.floor(h * dpr);
+    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    this.render();
+  }
+
+  setTracks(trackMetaList, sessionDuration) {
+    this.tracks = trackMetaList;
+    this.sessionDuration = Math.max(1.0, sessionDuration || 16.0);
+    this._clampView();
+    this.render();
+  }
+
+  setChannelFlags(flags) {
+    this.channelFlags = flags;
+    this.render();
+  }
+
+  setPlayhead(sec, autoFollow = true) {
+    this.playheadSec = Math.max(0, Math.min(this.sessionDuration, sec || 0));
+    if (autoFollow && this.hZoom > 1.0) {
+      const vis = this.visibleDuration();
+      if (this.playheadSec > this.viewStartSec + vis * 0.92 || this.playheadSec < this.viewStartSec) {
+        this.viewStartSec = Math.max(0, this.playheadSec - vis * 0.15);
+        this._clampView();
+      }
+    }
+    this.render();
+  }
+
+  visibleDuration() {
+    return this.sessionDuration / Math.max(1.0, this.hZoom);
+  }
+
+  setHZoom(z, anchorSec = null) {
+    const prevVis = this.visibleDuration();
+    const nextZ = Math.max(1.0, Math.min(50.0, z));
+    const anchor = anchorSec !== null ? anchorSec : this.viewStartSec + prevVis * 0.5;
+    const anchorFrac = prevVis > 0 ? (anchor - this.viewStartSec) / prevVis : 0.5;
+    this.hZoom = nextZ;
+    const nextVis = this.visibleDuration();
+    this.viewStartSec = anchor - anchorFrac * nextVis;
+    this._clampView();
+    this.onZoomChange({ hZoom: this.hZoom, vZoom: this.vZoom });
+    this.render();
+  }
+
+  setVZoom(z) {
+    this.vZoom = Math.max(0.5, Math.min(4.0, z));
+    this.onZoomChange({ hZoom: this.hZoom, vZoom: this.vZoom });
+    this.render();
+  }
+
+  _clampView() {
+    const maxStart = Math.max(0, this.sessionDuration - this.visibleDuration());
+    this.viewStartSec = Math.max(0, Math.min(maxStart, this.viewStartSec));
+    if (this.scrollInput) {
+      this.scrollInput.disabled = maxStart <= 0.0001;
+      this.scrollInput.value = maxStart > 0 ? String(Math.round((this.viewStartSec / maxStart) * 1000)) : '0';
+    }
+  }
+
+  _xToSec(clientX) {
+    const rect = this.canvas.getBoundingClientRect();
+    const x = clientX - rect.left;
+    const plotW = Math.max(1, this.cssWidth - HEADER_W);
+    const frac = Math.max(0, Math.min(1, (x - HEADER_W) / plotW));
+    return this.viewStartSec + frac * this.visibleDuration();
+  }
+
+  _yToTrack(clientY) {
+    const rect = this.canvas.getBoundingClientRect();
+    const y = clientY - rect.top - RULER_H;
+    const laneH = (this.cssHeight - RULER_H) / 4;
+    if (y < 0 || laneH <= 0) return 0;
+    return Math.max(0, Math.min(3, Math.floor(y / laneH)));
+  }
+
+  _bindEvents() {
+    this.canvas.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      this.scrubbing = true;
+      this.canvas.setPointerCapture(e.pointerId);
+      const sec = this._xToSec(e.clientX);
+      this.playheadSec = sec;
+      this.onSeek(sec);
+      this.render();
+    });
+
+    this.canvas.addEventListener('pointermove', (e) => {
+      if (!this.scrubbing) return;
+      const sec = this._xToSec(e.clientX);
+      this.playheadSec = sec;
+      this.onSeek(sec);
+      this.render();
+    });
+
+    const endScrub = (e) => {
+      if (!this.scrubbing) return;
+      this.scrubbing = false;
+      try {
+        this.canvas.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+    };
+    this.canvas.addEventListener('pointerup', endScrub);
+    this.canvas.addEventListener('pointercancel', endScrub);
+
+    this.canvas.addEventListener(
+      'wheel',
+      (e) => {
+        e.preventDefault();
+        if (Math.abs(e.deltaX) > Math.abs(e.deltaY) && this.hZoom > 1.0) {
+          const shift = (e.deltaX / Math.max(1, this.cssWidth - HEADER_W)) * this.visibleDuration();
+          this.viewStartSec += shift;
+          this._clampView();
+          this.render();
+        } else {
+          const factor = e.deltaY < 0 ? 1.25 : 0.8;
+          this.setHZoom(this.hZoom * factor, this._xToSec(e.clientX));
+        }
+      },
+      { passive: false }
+    );
+
+    if (this.scrollInput) {
+      this.scrollInput.addEventListener('input', () => {
+        const maxStart = Math.max(0, this.sessionDuration - this.visibleDuration());
+        this.viewStartSec = (Number(this.scrollInput.value) / 1000) * maxStart;
+        this.render();
+      });
+    }
+
+    // Drag & drop onto specific track lane
+    this.wrapEl.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      this.wrapEl.classList.add('drag-over');
+      const tr = this._yToTrack(e.clientY);
+      if (tr !== this.hoverTrack) {
+        this.hoverTrack = tr;
+        this.render();
+      }
+    });
+
+    this.wrapEl.addEventListener('dragleave', () => {
+      this.wrapEl.classList.remove('drag-over');
+      this.hoverTrack = -1;
+      this.render();
+    });
+
+    this.wrapEl.addEventListener('drop', (e) => {
+      e.preventDefault();
+      this.wrapEl.classList.remove('drag-over');
+      const tr = this._yToTrack(e.clientY);
+      this.hoverTrack = -1;
+      this.render();
+      const file = e.dataTransfer?.files?.[0];
+      if (file) {
+        this.onDropFile(tr, file);
+      }
+    });
+  }
+
+  render() {
+    const ctx = this.ctx;
+    const W = this.cssWidth;
+    const H = this.cssHeight;
+    if (!W || !H) return;
+
+    const plotX = HEADER_W;
+    const plotW = Math.max(1, W - plotX);
+    const lanesH = H - RULER_H;
+    const laneH = lanesH / 4;
+    const visSec = this.visibleDuration();
+    const startSec = this.viewStartSec;
+
+    const cCanvasBg = this._cssVar('--tl-canvas-bg', '#0e1822');
+    const cRulerBg = this._cssVar('--tl-ruler-bg', '#162534');
+    const cRulerBorder = this._cssVar('--tl-ruler-border', '#2e4963');
+    const cLaneEven = this._cssVar('--tl-lane-even', '#0f1a25');
+    const cLaneOdd = this._cssVar('--tl-lane-odd', '#121f2d');
+    const cHdrBg = this._cssVar('--tl-track-hdr-bg', '#192a3b');
+    const cHdrBorder = this._cssVar('--tl-track-hdr-border', '#263d54');
+    const cGrid = this._cssVar('--tl-grid', '#172838');
+    const cMuted = this._cssVar('--text-muted', '#9cb8d1');
+    const cText = this._cssVar('--text-primary', '#f0f6fc');
+
+    // Background
+    ctx.fillStyle = cCanvasBg;
+    ctx.fillRect(0, 0, W, H);
+
+    // Top time ruler
+    ctx.fillStyle = cRulerBg;
+    ctx.fillRect(0, 0, W, RULER_H);
+    ctx.strokeStyle = cRulerBorder;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, RULER_H - 0.5);
+    ctx.lineTo(W, RULER_H - 0.5);
+    ctx.stroke();
+
+    // Grid & ruler ticks
+    const step = chooseRulerStep(visSec, plotW);
+    const firstTick = Math.ceil(startSec / step) * step;
+    ctx.font = '600 10px "SF Mono", Menlo, Monaco, monospace';
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+
+    for (let t = firstTick; t <= startSec + visSec + 1e-6; t += step) {
+      const x = plotX + ((t - startSec) / visSec) * plotW;
+      ctx.strokeStyle = cGrid;
+      ctx.beginPath();
+      ctx.moveTo(Math.round(x) + 0.5, RULER_H);
+      ctx.lineTo(Math.round(x) + 0.5, H);
+      ctx.stroke();
+
+      ctx.strokeStyle = cRulerBorder;
+      ctx.beginPath();
+      ctx.moveTo(Math.round(x) + 0.5, RULER_H - 6);
+      ctx.lineTo(Math.round(x) + 0.5, RULER_H);
+      ctx.stroke();
+
+      ctx.fillStyle = cMuted;
+      ctx.fillText(formatRulerTime(t, step), x + 4, RULER_H * 0.5);
+    }
+
+    const anySolo = this.channelFlags.some((f) => f.solo);
+
+    // 4 Track lanes
+    for (let ch = 0; ch < 4; ch++) {
+      const y0 = RULER_H + ch * laneH;
+      const accent = TRACK_ACCENTS[ch];
+      const rmsColor = TRACK_FILL_RMS[ch];
+      const tr = this.tracks[ch];
+      const flag = this.channelFlags[ch] || { mute: false, solo: false };
+      const dimmed = flag.mute || (anySolo && !flag.solo);
+
+      // Lane background
+      ctx.fillStyle = ch % 2 === 0 ? cLaneEven : cLaneOdd;
+      ctx.fillRect(plotX, y0, plotW, laneH);
+
+      if (this.hoverTrack === ch) {
+        ctx.fillStyle = 'rgba(77, 163, 255, 0.14)';
+        ctx.fillRect(plotX, y0, plotW, laneH);
+      }
+
+      // Left track header badge
+      ctx.fillStyle = cHdrBg;
+      ctx.fillRect(0, y0, HEADER_W, laneH);
+      ctx.fillStyle = accent;
+      ctx.fillRect(0, y0, 3, laneH);
+
+      ctx.fillStyle = dimmed ? cMuted : cText;
+      ctx.font = '700 10.5px -apple-system, BlinkMacSystemFont, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`CH ${ch + 1}`, HEADER_W * 0.5 + 1, y0 + laneH * 0.5);
+
+      // Lane divider
+      ctx.strokeStyle = cHdrBorder;
+      ctx.beginPath();
+      ctx.moveTo(0, Math.round(y0 + laneH) - 0.5);
+      ctx.lineTo(W, Math.round(y0 + laneH) - 0.5);
+      ctx.stroke();
+
+      // Centerline
+      const cy = y0 + laneH * 0.55;
+      ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+      ctx.beginPath();
+      ctx.moveTo(plotX, cy);
+      ctx.lineTo(W, cy);
+      ctx.stroke();
+
+      if (tr && tr.peaks && tr.duration > 0) {
+        const clipStartX = plotX + ((0 - startSec) / visSec) * plotW;
+        const clipEndX = plotX + ((tr.duration - startSec) / visSec) * plotW;
+        const drawX0 = Math.max(plotX, clipStartX);
+        const drawX1 = Math.min(W, clipEndX);
+
+        if (drawX1 > drawX0) {
+          ctx.save();
+          ctx.globalAlpha = dimmed ? 0.34 : 1.0;
+
+          // Clip container box
+          ctx.fillStyle = `${accent}1a`;
+          ctx.strokeStyle = `${accent}78`;
+          ctx.lineWidth = 1;
+          ctx.fillRect(drawX0, y0 + 2, drawX1 - drawX0, laneH - 4);
+          ctx.strokeRect(drawX0 + 0.5, y0 + 2.5, drawX1 - drawX0 - 1, laneH - 5);
+
+          // Waveform Peak + RMS dual layer
+          const halfAmp = (laneH - 18) * 0.48;
+          const bins = tr.peaks.length;
+          const pxStart = Math.floor(drawX0);
+          const pxEnd = Math.ceil(drawX1);
+
+          // Outer Peak polygon
+          ctx.fillStyle = `${accent}9e`;
+          ctx.beginPath();
+          for (let px = pxStart; px <= pxEnd; px++) {
+            const tSec = startSec + ((px - plotX) / plotW) * visSec;
+            const bIdx = Math.min(bins - 1, Math.max(0, Math.floor((tSec / tr.duration) * bins)));
+            const amp = Math.min(1.0, tr.peaks[bIdx] * this.vZoom) * halfAmp;
+            if (px === pxStart) ctx.moveTo(px, cy - amp);
+            else ctx.lineTo(px, cy - amp);
+          }
+          for (let px = pxEnd; px >= pxStart; px--) {
+            const tSec = startSec + ((px - plotX) / plotW) * visSec;
+            const bIdx = Math.min(bins - 1, Math.max(0, Math.floor((tSec / tr.duration) * bins)));
+            const amp = Math.min(1.0, tr.peaks[bIdx] * this.vZoom) * halfAmp;
+            ctx.lineTo(px, cy + amp);
+          }
+          ctx.closePath();
+          ctx.fill();
+
+          // Inner RMS core
+          ctx.fillStyle = rmsColor;
+          ctx.beginPath();
+          for (let px = pxStart; px <= pxEnd; px++) {
+            const tSec = startSec + ((px - plotX) / plotW) * visSec;
+            const bIdx = Math.min(bins - 1, Math.max(0, Math.floor((tSec / tr.duration) * bins)));
+            const amp = Math.min(1.0, tr.rms[bIdx] * this.vZoom) * halfAmp;
+            if (px === pxStart) ctx.moveTo(px, cy - amp);
+            else ctx.lineTo(px, cy - amp);
+          }
+          for (let px = pxEnd; px >= pxStart; px--) {
+            const tSec = startSec + ((px - plotX) / plotW) * visSec;
+            const bIdx = Math.min(bins - 1, Math.max(0, Math.floor((tSec / tr.duration) * bins)));
+            const amp = Math.min(1.0, tr.rms[bIdx] * this.vZoom) * halfAmp;
+            ctx.lineTo(px, cy + amp);
+          }
+          ctx.closePath();
+          ctx.fill();
+
+          // Clip title top-left
+          ctx.fillStyle = cText;
+          ctx.font = '700 10px -apple-system, BlinkMacSystemFont, sans-serif';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'top';
+          ctx.fillText(tr.name, drawX0 + 6, y0 + 4);
+
+          ctx.restore();
+        }
+      } else {
+        ctx.fillStyle = 'rgba(156, 184, 209, 0.35)';
+        ctx.font = '500 10px -apple-system, BlinkMacSystemFont, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('Drop .wav / .mp3 / .ogg here', plotX + plotW * 0.5, y0 + laneH * 0.5);
+      }
+    }
+
+    // Header right border
+    ctx.strokeStyle = cHdrBorder;
+    ctx.beginPath();
+    ctx.moveTo(HEADER_W - 0.5, 0);
+    ctx.lineTo(HEADER_W - 0.5, H);
+    ctx.stroke();
+
+    // Playhead needle & triangle marker
+    if (this.playheadSec >= startSec && this.playheadSec <= startSec + visSec) {
+      const px = plotX + ((this.playheadSec - startSec) / visSec) * plotW;
+      ctx.strokeStyle = '#d4fff0';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(px, RULER_H - 1);
+      ctx.lineTo(px, H);
+      ctx.stroke();
+
+      ctx.fillStyle = '#48d18a';
+      ctx.beginPath();
+      ctx.moveTo(px - 5, RULER_H - 11);
+      ctx.lineTo(px + 5, RULER_H - 11);
+      ctx.lineTo(px, RULER_H - 1);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+}

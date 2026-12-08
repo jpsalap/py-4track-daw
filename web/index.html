@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="studio">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mini-DAW — Interactive 4-Track Web Demo</title>
+  <link rel="stylesheet" href="./styles/themes.css" />
+  <link rel="stylesheet" href="./styles/console.css" />
+</head>
+<body>
+  <!-- Web Demo Header Bar -->
+  <header class="web-topbar">
+    <div class="topbar-brand">
+      <span class="brand-mark">MD</span>
+      <span class="brand-title">Mini-DAW</span>
+      <span class="brand-pill">Live Web Demo</span>
+    </div>
+    <div class="topbar-actions">
+      <button id="btnLoop" class="top-btn active" title="Loop playback continuously">↻ Loop: ON</button>
+      <button id="btnLoadDemo" class="top-btn" title="Reload built-in 4-track demo session">Load Demo Mix</button>
+      <select id="themeSelect" class="theme-select" aria-label="Console Theme">
+        <option value="studio">Studio Dark (Qt 6)</option>
+        <option value="classic">Classic Blue (v1.3)</option>
+      </select>
+      <a
+        class="top-btn cta-download"
+        href="https://github.com/jpsalap/py-4track-daw/releases/latest"
+        target="_blank"
+        rel="noopener noreferrer"
+      >
+        ⬇ Download macOS App
+      </a>
+    </div>
+  </header>
+
+  <main class="daw-shell">
+    <!-- Top Arrange / Waveform View -->
+    <section class="timeline-card" aria-label="Waveform Arrange View">
+      <div class="timeline-header">
+        <span class="timeline-title">
+          ARRANGE · WAVEFORMS (CLICK/DRAG TO SCRUB · DROP .WAV / .MP3 / .OGG ON ANY TRACK)
+        </span>
+        <div class="timeline-controls">
+          <div class="zoom-group">
+            <span class="zoom-label">V-ZOOM</span>
+            <button id="vZoomOut" class="mini-btn" title="Decrease waveform amplitude zoom">−</button>
+            <span id="vZoomVal" class="zoom-val mono">1.0x</span>
+            <button id="vZoomIn" class="mini-btn" title="Increase waveform amplitude zoom">+</button>
+            <button id="vZoomReset" class="mini-btn" title="Reset vertical zoom">1x</button>
+          </div>
+          <div class="zoom-group">
+            <span class="zoom-label">H-ZOOM</span>
+            <button id="hZoomOut" class="mini-btn" title="Zoom out horizontally">−</button>
+            <span id="hZoomVal" class="zoom-val mono">1.0x</span>
+            <button id="hZoomIn" class="mini-btn" title="Zoom in horizontally">+</button>
+            <button id="hZoomFit" class="mini-btn" title="Fit full song (Cmd/Ctrl+0)">Fit</button>
+          </div>
+          <div class="timecode-display mono">
+            <span id="tcCurrent">00:00</span>
+            <span class="tc-total"> / <span id="tcTotal">00:16</span></span>
+          </div>
+        </div>
+      </div>
+
+      <div id="timelineWrap" class="timeline-canvas-wrap">
+        <canvas id="timelineCanvas"></canvas>
+      </div>
+
+      <div class="timeline-scrollbar-row">
+        <input id="timelineScroll" type="range" min="0" max="1000" value="0" aria-label="Timeline horizontal scroll" />
+      </div>
+    </section>
+
+    <!-- Bottom 6-Column Mixer Console -->
+    <section class="mixer-board" aria-label="Mixer Console">
+      <!-- 4 Channel Strips populated dynamically by app.js -->
+      <div id="chStrip0" class="strip-card" style="--strip-accent: var(--ch1-accent);"></div>
+      <div id="chStrip1" class="strip-card" style="--strip-accent: var(--ch2-accent);"></div>
+      <div id="chStrip2" class="strip-card" style="--strip-accent: var(--ch3-accent);"></div>
+      <div id="chStrip3" class="strip-card" style="--strip-accent: var(--ch4-accent);"></div>
+
+      <!-- Master Bus Strip -->
+      <div class="strip-card master-card" style="--strip-accent: var(--master-accent);">
+        <div class="strip-header">MASTER BUS</div>
+        <div class="strip-body">
+          <div class="master-sum-pill">SUM · CH 1–4</div>
+          <div class="master-subhead">PEAK / FADER</div>
+          <div class="readout-pair">
+            <div id="masterPeakBadge" class="db-badge peak-badge mono" title="Click to clear peak hold">-∞ dB</div>
+            <div id="masterFaderBadge" class="db-badge fader-badge unity mono">0.0 dB</div>
+          </div>
+
+          <div class="meter-fader-stage">
+            <div class="meter-col">
+              <canvas id="masterMeterCanvas" class="master-meter-canvas"></canvas>
+            </div>
+            <div class="fader-col">
+              <canvas id="masterFaderCanvas" class="fader-canvas"></canvas>
+            </div>
+          </div>
+
+          <div class="limiter-row">
+            <button id="btnMasterLimiter" class="limiter-btn active" title="Toggle zero-latency stereo brickwall limiter">
+              LIM -0.3 dB
+            </button>
+            <button id="btnMasterLimiterGear" class="limiter-gear" title="Master Limiter Settings">⚙</button>
+          </div>
+
+          <button id="btnMasterUnity" class="unity-btn" title="Reset Master Fader to 0.0 dB">0.0 dB Unity</button>
+        </div>
+      </div>
+
+      <!-- Control & Export Panel -->
+      <div class="strip-card" style="--strip-accent: var(--ctrl-accent);">
+        <div class="strip-header">CONTROL &amp; EXPORT</div>
+        <div class="strip-body">
+          <div class="section-label">TRANSPORT</div>
+          <div class="transport-bay">
+            <button id="btnStop" class="transport-btn stop" title="Stop & return to 00:00">
+              <svg viewBox="0 0 16 16" fill="currentColor"><rect x="3" y="3" width="10" height="10" rx="1.5"/></svg>
+              <span>STOP</span>
+            </button>
+            <button id="btnPlay" class="transport-btn play" title="Play / Resume (Spacebar)">
+              <svg viewBox="0 0 16 16" fill="currentColor"><polygon points="4,2.5 13.5,8 4,13.5"/></svg>
+              <span>PLAY</span>
+            </button>
+            <button id="btnPause" class="transport-btn pause" title="Pause in place (Spacebar)">
+              <svg viewBox="0 0 16 16" fill="currentColor"><rect x="3.5" y="3" width="3.3" height="10" rx="1"/><rect x="9.2" y="3" width="3.3" height="10" rx="1"/></svg>
+              <span>PAUSE</span>
+            </button>
+            <button id="btnRec" class="transport-btn rec" title="Multi-track overdub recording (Desktop macOS app)">
+              <svg viewBox="0 0 16 16" fill="currentColor"><circle cx="8" cy="8" r="5"/></svg>
+              <span>REC</span>
+            </button>
+          </div>
+
+          <div class="status-head-row">
+            <span class="section-label">STATUS</span>
+            <span id="dspBadge" class="dsp-badge mono">DSP: …</span>
+          </div>
+          <div id="statusBox" class="status-box">Ready — Press Play</div>
+
+          <div class="section-label">BOUNCE MIX NAME</div>
+          <input id="mixNameInput" class="mix-input" type="text" placeholder="Optional filename (e.g. final_mix)" />
+
+          <div class="section-label">BOUNCE FORMAT (.WAV)</div>
+          <div id="bounceFormatPills" class="format-pills">
+            <button class="fmt-pill active" data-fmt="16">16-bit</button>
+            <button class="fmt-pill" data-fmt="24">24-bit</button>
+            <button class="fmt-pill" data-fmt="32i">32i</button>
+            <button class="fmt-pill" data-fmt="32f">32f</button>
+          </div>
+
+          <button id="btnDither" class="dither-btn active" title="Apply 1-LSB triangular PDF dither on 16/24-bit PCM bounce">
+            <span>●</span>
+            <span>TPDF Dither (1-LSB)</span>
+          </button>
+
+          <button id="btnBounce" class="bounce-btn">Bounce Mix (.wav)</button>
+          <div id="bounceProgressTrack" class="bounce-progress-track">
+            <div id="bounceProgressFill" class="bounce-progress-fill"></div>
+          </div>
+          <div id="bounceStatus" class="bounce-status">Bounce: ready</div>
+
+          <div class="guide-box">
+            <div class="section-label">QUICK GUIDE</div>
+            <ul>
+              <li>Press <strong>Spacebar</strong> to Play / Pause</li>
+              <li>Drop <strong>.wav / .mp3 / .ogg</strong> onto any track</li>
+              <li>Click <strong>⚙</strong> on inserts to tweak live DSP</li>
+              <li>Scroll over timeline to zoom; click/drag to scrub</li>
+              <li>Double-click any fader or pan to reset</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Hidden File Input for Channel File Picker -->
+  <input id="channelFileInput" type="file" accept=".wav,.mp3,.ogg,.flac,.m4a,.aac,audio/*" hidden />
+
+  <!-- Floating FX Parameter Modal -->
+  <div id="fxModalBackdrop" class="modal-backdrop" role="dialog" aria-modal="true">
+    <div id="fxModalDialog" class="modal-dialog">
+      <div class="modal-header">
+        <span id="fxModalTitle" class="modal-title">Effect Parameters</span>
+        <button id="fxModalClose" class="modal-close" aria-label="Close">×</button>
+      </div>
+      <div id="fxModalBody" class="modal-body"></div>
+      <div class="modal-footer">
+        <button id="fxModalReset" class="top-btn">Reset Defaults</button>
+        <button id="fxModalDone" class="top-btn active">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Desktop-Only Overdub Recording CTA Modal -->
+  <div id="desktopCtaBackdrop" class="modal-backdrop" role="dialog" aria-modal="true">
+    <div class="modal-dialog" style="--modal-accent: #f24957;">
+      <div class="modal-header">
+        <span class="modal-title">Multi-Track Overdub Recording — Desktop App</span>
+        <button id="ctaModalClose" class="modal-close" aria-label="Close">×</button>
+      </div>
+      <div class="modal-body">
+        <p style="margin:0; line-height:1.5; color: var(--text-primary);">
+          This web demo lets you preview the real-time Mini-DAW console, C/WASM DSP inserts, metering, and WAV bounce right in your browser.
+        </p>
+        <ul class="cta-feature-list">
+          <li><strong>Synchronized Overdub Recording:</strong> Capture 16-bit, 24-bit, or 32-bit float mic takes over backing tracks with low-latency PortAudio I/O.</li>
+          <li><strong>Direct Disk Streaming:</strong> Mix long multi-track 24-bit/32f/64f WAV sessions without browser RAM limits.</li>
+          <li><strong>Native 4-Core C Bounce:</strong> Up to 698× realtime offline rendering via native <code>libminidaw_dsp.dylib</code>.</li>
+        </ul>
+      </div>
+      <div class="modal-footer">
+        <button id="ctaModalDismiss" class="top-btn">Keep Exploring Demo</button>
+        <a
+          class="top-btn cta-download"
+          href="https://github.com/jpsalap/py-4track-daw/releases/latest"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          ⬇ Download macOS App
+        </a>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./ui/app.js"></script>
+</body>
+</html>

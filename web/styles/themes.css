@@ -1,0 +1,113 @@
+/*
+ * Visual theme tokens ported 1:1 from themes.py
+ * Supports data-theme="studio" (default) and data-theme="classic"
+ */
+
+:root,
+[data-theme="studio"] {
+  --bg-root: #1a2836;
+  --bg-strip: #263e54;
+  --bg-master: #22384c;
+  --bg-header: #1b2f40;
+  --bg-well: #14222f;
+  --border: #3c5c78;
+  --border-master: #4e7699;
+  --border-subtle: #38546e;
+  --border-header: #2e4963;
+  --divider: #314e68;
+  --text-primary: #f0f6fc;
+  --text-muted: #9cb8d1;
+  --unity-gold: #ffd166;
+  --boost-coral: #fc8181;
+  --status-fg: #7ef2b8;
+  --unity-btn-bg: #1e3447;
+  --unity-btn-hover: #2a4763;
+
+  --card-radius: 6px;
+  --ctrl-radius: 5px;
+  --btn-radius: 4px;
+  --transport-radius: 6px;
+
+  --meter-bg: #0e1924;
+  --meter-border: #36536e;
+  --badge-bg: #14222f;
+  --badge-border: #2c465e;
+  --pan-bg: #111e2b;
+  --pan-border: #36536e;
+  --transport-bg: #23384c;
+  --transport-hover: #2e4b66;
+  --transport-border: #426382;
+  --file-well-bg: #182836;
+  --file-well-border: #38546e;
+
+  --tl-frame-bg: #182836;
+  --tl-frame-border: #3c5c78;
+  --tl-hdr-bg: #1b2d3e;
+  --tl-hdr-border: #2b455e;
+  --tl-canvas-bg: #0e1822;
+  --tl-ruler-bg: #162534;
+  --tl-ruler-border: #2e4963;
+  --tl-lane-even: #0f1a25;
+  --tl-lane-odd: #121f2d;
+  --tl-track-hdr-bg: #192a3b;
+  --tl-track-hdr-border: #263d54;
+  --tl-grid: #172838;
+
+  /* Track accents (match window.py TRACK_ACCENTS) */
+  --ch1-accent: #4da3ff;
+  --ch2-accent: #48d18a;
+  --ch3-accent: #f5c542;
+  --ch4-accent: #a375ff;
+  --master-accent: #f5c542;
+  --ctrl-accent: #5aa9f5;
+}
+
+[data-theme="classic"] {
+  --bg-root: #1d2d3d;
+  --bg-strip: #2b455c;
+  --bg-master: #263e54;
+  --bg-header: #203548;
+  --bg-well: #182836;
+  --border: #426382;
+  --border-master: #4f7496;
+  --border-subtle: #38546e;
+  --border-header: #3b5975;
+  --divider: #3b5975;
+  --text-primary: #f0f6fc;
+  --text-muted: #9cb8d1;
+  --unity-gold: #ffd166;
+  --boost-coral: #fc8181;
+  --status-fg: #7ef2b8;
+  --unity-btn-bg: #1e3447;
+  --unity-btn-hover: #2b4863;
+
+  --card-radius: 2px;
+  --ctrl-radius: 2px;
+  --btn-radius: 2px;
+  --transport-radius: 3px;
+
+  --meter-bg: #101c28;
+  --meter-border: #3b5975;
+  --badge-bg: #182836;
+  --badge-border: #2c465e;
+  --pan-bg: #182836;
+  --pan-border: #426382;
+  --transport-bg: #253b50;
+  --transport-hover: #314f6b;
+  --transport-border: #4a6e8f;
+  --file-well-bg: #182836;
+  --file-well-border: #426382;
+
+  --tl-frame-bg: #203548;
+  --tl-frame-border: #426382;
+  --tl-hdr-bg: #203548;
+  --tl-hdr-border: #3b5975;
+  --tl-canvas-bg: #13212e;
+  --tl-ruler-bg: #1b2e40;
+  --tl-ruler-border: #3b5975;
+  --tl-lane-even: #142331;
+  --tl-lane-odd: #182939;
+  --tl-track-hdr-bg: #203548;
+  --tl-track-hdr-border: #38546e;
+  --tl-grid: #1e3347;
+}
