@@ -21,6 +21,7 @@ from wav_io import (
 )
 
 RECOVERY_PREFIX = "Mini-DAW_Recovery_"
+RECOVERY_ARCHIVE_DIR = "Recovery Archive"
 _LEGACY_TMP_PREFIX = ".minidaw_rec_"
 _CHECKPOINT_INTERVAL_SEC = 1.0
 _CHECKPOINT_INTERVAL_BYTES = 65536
@@ -174,20 +175,111 @@ def find_recoverable_recordings(search_dir):
     return [p for _mtime, p in candidates]
 
 
-def recover_recording_to_path(src_path, dst_path):
+def is_reserved_recovery_filename(filepath):
+    """Return True if basename uses a reserved recovery/temp prefix scanned at startup."""
+    name = os.path.basename(str(filepath))
+    return (name.startswith(RECOVERY_PREFIX) and name.endswith(".wav")) or (
+        name.startswith(_LEGACY_TMP_PREFIX) and name.endswith(".tmp.wav")
+    )
+
+
+def default_recovered_save_path(src_path, dest_dir=None):
+    """Generate a non-reserved, non-colliding default save path for a recovered recording."""
+    target_dir = dest_dir or os.path.dirname(os.path.abspath(src_path)) or "."
+    raw_stem = os.path.splitext(os.path.basename(src_path))[0].lstrip(".")
+    if raw_stem.startswith(RECOVERY_PREFIX):
+        suffix = raw_stem[len(RECOVERY_PREFIX) :]
+        base = f"Recovered_Recording_{suffix}" if suffix else "Recovered_Recording"
+    else:
+        base = f"Recovered_Recording_{time.strftime('%Y%m%d_%H%M%S')}"
+    candidate = os.path.join(target_dir, f"{base}.wav")
+    idx = 2
+    while os.path.exists(candidate):
+        candidate = os.path.join(target_dir, f"{base}_{idx}.wav")
+        idx += 1
+    return candidate
+
+
+def _archive_recovered_original(src_path):
+    """Move an interrupted original WAV into 'Recovery Archive/' so it won't re-prompt on startup."""
+    parent_dir = os.path.dirname(os.path.abspath(src_path)) or "."
+    archive_dir = os.path.join(parent_dir, RECOVERY_ARCHIVE_DIR)
+    os.makedirs(archive_dir, exist_ok=True)
+    raw_name = os.path.basename(src_path)
+    visible_name = raw_name.lstrip(".") or raw_name
+    stem, ext = os.path.splitext(visible_name)
+    dest = os.path.join(archive_dir, visible_name)
+    idx = 2
+    while os.path.exists(dest):
+        dest = os.path.join(archive_dir, f"{stem}_{idx}{ext}")
+        idx += 1
+    shutil.move(src_path, dest)
+    return dest
+
+
+def recover_recording_to_path(src_path, dst_path, archive_original=True, return_details=False):
     """Save a recoverable WAV to dst_path, repairing a copy if its header was not finalized.
 
     If ``src_path`` has an unfinalized header (e.g., 32-bit float or PCM after a crash),
-    repairs into a fresh valid WAV at ``dst_path`` while preserving ``src_path`` untouched.
-    Returns ``(repaired_bool, recovered_frames)``.
+    rebuilds a validated WAV copy at ``dst_path`` and attempts to archive the original
+    interrupted file into ``Recovery Archive/``. If archiving fails after the destination
+    is safely written and verified, the save still succeeds and reports ``archive_warning``
+    instead of raising a misleading save error.
+
+    Returns ``(repaired_bool, recovered_frames)`` by default, or a details dict when
+    ``return_details=True``.
     """
+    src_real = os.path.realpath(src_path)
+    dst_real = os.path.realpath(dst_path)
+    if src_real == dst_real or (
+        os.path.exists(src_path)
+        and os.path.exists(dst_path)
+        and os.path.samefile(src_path, dst_path)
+    ):
+        raise ValueError("Choose a different destination for the recovered recording.")
+
+    src_dir_real = os.path.realpath(os.path.dirname(os.path.abspath(src_path)) or ".")
+    dst_dir_real = os.path.realpath(os.path.dirname(os.path.abspath(dst_path)) or ".")
+    if dst_dir_real == src_dir_real and is_reserved_recovery_filename(dst_path):
+        raise ValueError(
+            f"Recovered recording destination cannot use a reserved '{RECOVERY_PREFIX}' "
+            "or temporary recovery filename in the same folder."
+        )
+
     info = inspect_wav_payload(src_path)
     if info is None or info["payload_frames"] <= 0:
         raise ValueError(f"No recoverable audio payload found in {src_path}")
     if info["needs_repair"]:
         frames = repair_unfinalized_wav_copy(src_path, dst_path)
+        with open_wav_read(dst_path) as verified_rdr:
+            if verified_rdr.getnframes() != frames:
+                raise ValueError(
+                    f"Repaired WAV frame count mismatch (expected {frames}, got {verified_rdr.getnframes()})"
+                )
+        archived_path = None
+        archive_warning = None
+        if archive_original and os.path.exists(src_path):
+            try:
+                archived_path = _archive_recovered_original(src_path)
+            except OSError as exc:
+                archive_warning = str(exc)
+        if return_details:
+            return {
+                "repaired": True,
+                "frames": frames,
+                "archived_path": archived_path,
+                "archive_warning": archive_warning,
+            }
         return True, frames
+
     shutil.move(src_path, dst_path)
+    if return_details:
+        return {
+            "repaired": False,
+            "frames": info["header_frames"],
+            "archived_path": None,
+            "archive_warning": None,
+        }
     return False, info["header_frames"]
 
 

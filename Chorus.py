@@ -1,4 +1,5 @@
 # Chorus Effect (DSP Processor + PySide6 Parameter Dialog)
+import array
 import ctypes
 import math
 import threading
@@ -96,7 +97,17 @@ class ChorusProcessor:
         with self._proc_lock:
             self._phase = 0.0
             if self._buf_len > 0:
-                if _dsp is not None and _dsp.AVAILABLE:
+                if (
+                    _dsp is not None
+                    and _dsp.AVAILABLE
+                    and isinstance(self._buffer, array.array)
+                    and self._buffer.typecode == "d"
+                    and len(self._buffer) == self._buf_len
+                ):
+                    ctypes.memset(_dsp.f64_ptr(self._buffer), 0, self._buf_len * 8)
+                elif _dsp is not None and _dsp.USE_NUMPY and isinstance(self._buffer, _dsp.NP.ndarray):
+                    self._buffer.fill(0.0)
+                elif _dsp is not None and _dsp.AVAILABLE:
                     self._buffer = _dsp.alloc_f64(self._buf_len)
                 elif _dsp is not None and _dsp.USE_NUMPY:
                     self._buffer = _dsp.alloc_np_f64(self._buf_len)

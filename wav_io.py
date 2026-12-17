@@ -155,15 +155,6 @@ class WavReader:
         usable = actual_frames * self._frame_bytes
         return raw[:usable] if len(raw) != usable else raw
 
-    def checkpoint(self):
-        """Update RIFF/fact/data sizes in place and flush so abrupt termination stays readable."""
-        if self._fp is None:
-            return
-        nframes = self._bytes_written // self._frame_bytes
-        self._write_header(self._bytes_written, nframes)
-        self._fp.seek(0, 2)
-        self._fp.flush()
-
     def close(self):
         if self._fp is not None:
             try:
@@ -378,6 +369,9 @@ def repair_unfinalized_wav_copy(src_path, dst_path):
     fd, tmp_path = tempfile.mkstemp(prefix=".minidaw_repair_", suffix=".tmp.wav", dir=dst_dir)
     os.close(fd)
     try:
+        frame_bytes = info["channels"] * info["sampwidth"]
+        block_size = max(frame_bytes, (65536 // frame_bytes) * frame_bytes)
+        bytes_written = 0
         with open(src_path, "rb") as src_fp:
             src_fp.seek(info["data_offset"])
             remaining = info["payload_bytes"]
@@ -389,18 +383,18 @@ def repair_unfinalized_wav_copy(src_path, dst_path):
                 sample_format=info["sample_format"],
             ) as out_wf:
                 while remaining > 0:
-                    chunk = src_fp.read(min(65536, remaining))
-                    if not chunk:
-                        break
-                    # Keep frame alignment on unexpected EOF
-                    frame_bytes = info["channels"] * info["sampwidth"]
-                    usable = (len(chunk) // frame_bytes) * frame_bytes
-                    if usable > 0:
-                        out_wf.writeframes(chunk[:usable])
+                    requested = min(block_size, remaining)
+                    chunk = src_fp.read(requested)
+                    if len(chunk) != requested:
+                        raise EOFError(
+                            f"Incomplete audio payload: expected {requested} bytes, got {len(chunk)}"
+                        )
+                    out_wf.writeframes(chunk)
                     remaining -= len(chunk)
+                    bytes_written += len(chunk)
         os.replace(tmp_path, dst_path)
         tmp_path = None
-        return info["payload_frames"]
+        return bytes_written // frame_bytes
     except Exception:
         if tmp_path and os.path.exists(tmp_path):
             try:

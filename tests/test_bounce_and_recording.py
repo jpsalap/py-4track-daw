@@ -394,8 +394,13 @@ class TestOfflineBounceAndRecording(unittest.TestCase):
             was_repaired, frames = engine.recover_recording_to_path(crashed, repaired_dst)
             self.assertTrue(was_repaired)
             self.assertEqual(frames, 256)
-            # Original interrupted file must remain untouched
-            self.assertTrue(os.path.exists(crashed))
+            # Repaired original must be archived out of startup discovery (no repeated prompts)
+            self.assertEqual(engine.find_recoverable_recordings(tmp), [])
+            archive_dir = os.path.join(tmp, engine.RECOVERY_ARCHIVE_DIR)
+            self.assertTrue(os.path.isdir(archive_dir))
+            archived_files = os.listdir(archive_dir)
+            self.assertEqual(len(archived_files), 1)
+            self.assertFalse(archived_files[0].startswith("."))
             with open_wav_read(repaired_dst) as rdr:
                 self.assertEqual(rdr.getsampleformat(), "float")
                 self.assertEqual(rdr.getnframes(), 256)
@@ -414,6 +419,170 @@ class TestOfflineBounceAndRecording(unittest.TestCase):
                     self.assertEqual(rdr2.getnframes(), 256)
             finally:
                 wf2.close()
+
+    def test_byte_exact_unfinalized_wav_recovery_across_formats(self):
+        """Regression: 24-bit (>65536 B), 16-bit, and 32f recovery must preserve every byte identically."""
+        sr = 48000
+        # 32,768 frames at 24-bit mono = 98,304 bytes (> 65,536, crosses the 21,845-frame boundary!)
+        n_frames = 32768
+        # Build distinct, deterministic payloads for 16-bit, 24-bit, and 32f
+        payload_16 = array.array("h", [((i * 131) % 65535) - 32768 for i in range(n_frames)]).tobytes()
+        payload_24 = bytearray(n_frames * 3)
+        for i in range(n_frames):
+            v = ((i * 7919) % 16777215) - 8388608
+            u = v & 0xFFFFFF
+            payload_24[i * 3] = u & 0xFF
+            payload_24[i * 3 + 1] = (u >> 8) & 0xFF
+            payload_24[i * 3 + 2] = (u >> 16) & 0xFF
+        payload_24 = bytes(payload_24)
+        payload_32f = array.array(
+            "f", [(((i * 97) % 2000) - 1000) / 1000.0 for i in range(n_frames)]
+        ).tobytes()
+
+        cases = [
+            ("pcm16", 16, "pcm", payload_16),
+            ("pcm24", 24, "pcm", payload_24),
+            ("f32", 32, "float", payload_32f),
+        ]
+        for label, bit_depth, sfmt, payload in cases:
+            with self.subTest(format=label), tempfile.TemporaryDirectory() as tmp:
+                crashed = os.path.join(tmp, f".minidaw_rec_{label}.tmp.wav")
+                if sfmt == "float":
+                    wf = open_wav_write(crashed, 1, sr, bit_depth=32, sample_format="float")
+                    wf.writeframes(payload)
+                    wf._fp.flush()
+                    wf._fp.close()
+                    wf._fp = None
+                else:
+                    # Write unfinalized PCM WAV header (data_size = 0) + raw payload
+                    import struct
+                    sw = bit_depth // 8
+                    fmt_body = struct.pack("<HHIIHH", 1, 1, sr, sr * sw, sw, bit_depth)
+                    hdr = (
+                        struct.pack("<4sI4s", b"RIFF", 36, b"WAVE")
+                        + struct.pack("<4sI", b"fmt ", len(fmt_body))
+                        + fmt_body
+                        + struct.pack("<4sI", b"data", 0)
+                    )
+                    with open(crashed, "wb") as fp:
+                        fp.write(hdr)
+                        fp.write(payload)
+
+                self.assertIn(crashed, engine.find_recoverable_recordings(tmp))
+
+                dst = os.path.join(tmp, f"recovered_{label}.wav")
+                repaired, frames = engine.recover_recording_to_path(crashed, dst)
+                self.assertTrue(repaired)
+                self.assertEqual(frames, n_frames)
+
+                # Startup discovery no longer returns the recovered file
+                self.assertEqual(engine.find_recoverable_recordings(tmp), [])
+
+                # Byte-for-byte payload verification across all 32,768 frames
+                with open_wav_read(dst) as rdr:
+                    self.assertEqual(rdr.getnframes(), n_frames)
+                    self.assertEqual(rdr.getsampwidth(), bit_depth // 8)
+                    self.assertEqual(rdr.getsampleformat(), sfmt)
+                    recovered_bytes = rdr.readframes(n_frames)
+                    self.assertEqual(
+                        recovered_bytes,
+                        payload,
+                        f"Recovered {label} payload corrupted or misaligned",
+                    )
+
+    def test_recovery_rejects_same_path_and_reserved_prefix(self):
+        """Regression: same-path recovery & reserved recovery prefixes in same dir must be rejected."""
+        sr = 48000
+        samples = array.array("f", [0.25, -0.25] * 128)
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Unfinalized recovery WAV
+            unfin = os.path.join(tmp, f"{engine.RECOVERY_PREFIX}20261217_010101.wav")
+            wf = open_wav_write(unfin, 1, sr, bit_depth=32, sample_format="float")
+            wf.writeframes(samples.tobytes())
+            wf._fp.flush()
+            wf._fp.close()
+            wf._fp = None
+
+            # Reject identical source & destination
+            with self.assertRaises(ValueError):
+                engine.recover_recording_to_path(unfin, unfin)
+            self.assertTrue(os.path.exists(unfin))
+
+            # Reject reserved recovery prefix in the same directory
+            reserved_dst = os.path.join(tmp, f"{engine.RECOVERY_PREFIX}other.wav")
+            with self.assertRaises(ValueError):
+                engine.recover_recording_to_path(unfin, reserved_dst)
+            self.assertTrue(os.path.exists(unfin))
+            self.assertFalse(os.path.exists(reserved_dst))
+
+            # Default save path is distinct, non-reserved, and succeeds cleanly
+            default_dst = engine.default_recovered_save_path(unfin, tmp)
+            self.assertNotEqual(os.path.realpath(default_dst), os.path.realpath(unfin))
+            self.assertFalse(engine.is_reserved_recovery_filename(default_dst))
+            repaired, frames = engine.recover_recording_to_path(unfin, default_dst)
+            self.assertTrue(repaired)
+            self.assertEqual(frames, 256)
+            self.assertTrue(os.path.exists(default_dst))
+            self.assertEqual(engine.find_recoverable_recordings(tmp), [])
+
+            # 2. Finalized recovery WAV (no repair needed)
+            fin = os.path.join(tmp, f"{engine.RECOVERY_PREFIX}20261217_020202.wav")
+            _write_mono_pcm16(fin, [0.5, -0.5] * 128, sr)
+
+            with self.assertRaises(ValueError):
+                engine.recover_recording_to_path(fin, fin)
+            self.assertTrue(os.path.exists(fin))
+
+            with self.assertRaises(ValueError):
+                engine.recover_recording_to_path(
+                    fin, os.path.join(tmp, f"{engine.RECOVERY_PREFIX}copy.wav")
+                )
+            self.assertTrue(os.path.exists(fin))
+
+            fin_dst = engine.default_recovered_save_path(fin, tmp)
+            repaired2, frames2 = engine.recover_recording_to_path(fin, fin_dst)
+            self.assertFalse(repaired2)
+            self.assertEqual(frames2, 256)
+            self.assertTrue(os.path.exists(fin_dst))
+            self.assertFalse(os.path.exists(fin))
+            self.assertEqual(engine.find_recoverable_recordings(tmp), [])
+
+    def test_recovery_archive_failure_still_reports_successful_save(self):
+        """Archive directory failure must NOT raise a misleading save error after dst is verified."""
+        sr = 48000
+        samples = array.array("f", [0.3, -0.3] * 128)
+        with tempfile.TemporaryDirectory() as tmp:
+            crashed = os.path.join(tmp, ".minidaw_rec_archfail.tmp.wav")
+            wf = open_wav_write(crashed, 1, sr, bit_depth=32, sample_format="float")
+            wf.writeframes(samples.tobytes())
+            wf._fp.flush()
+            wf._fp.close()
+            wf._fp = None
+
+            # Create a regular file where 'Recovery Archive' dir would be created -> forces OSError
+            blocker = os.path.join(tmp, engine.RECOVERY_ARCHIVE_DIR)
+            with open(blocker, "wb") as f:
+                f.write(b"not-a-directory")
+
+            dst = os.path.join(tmp, "saved_ok.wav")
+            details = engine.recover_recording_to_path(crashed, dst, return_details=True)
+            self.assertTrue(details["repaired"])
+            self.assertEqual(details["frames"], 256)
+            self.assertIsNone(details["archived_path"])
+            self.assertIsNotNone(details["archive_warning"])
+            self.assertTrue(os.path.exists(dst))
+            self.assertTrue(os.path.exists(crashed))
+            with open_wav_read(dst) as rdr:
+                self.assertEqual(rdr.getnframes(), 256)
+
+    def test_normal_recording_rejects_reserved_recovery_prefix(self):
+        """Normal recordings must not produce filenames matched by the startup recovery scanner."""
+        self.assertEqual(window.sanitize_filename_stem("Mini-DAW_Recovery_demo"), "")
+        self.assertEqual(window.sanitize_filename_stem("Mini-DAW_Recovery_demo.wav"), "")
+        self.assertEqual(window.sanitize_filename_stem("normal_take"), "normal_take")
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                window.unique_recording_paths(tmp, "Mini-DAW_Recovery_demo", [0])
 
     def test_channel_state_rejects_invalid_effect_name(self):
         ch = window.ChannelState(0)

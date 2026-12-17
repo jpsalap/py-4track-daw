@@ -128,7 +128,7 @@ def format_audio_meta(sample_rate, bit_depth, channels, sample_format="pcm"):
 
 
 def sanitize_filename_stem(raw_name):
-    """Sanitize a user-entered filename stem (rejects paths, slashes, and control characters)."""
+    """Sanitize a user-entered filename stem (rejects paths, slashes, control chars, and reserved recovery prefixes)."""
     name = str(raw_name).strip()
     if not name or "/" in name or "\\" in name or os.sep in name:
         return ""
@@ -137,11 +137,17 @@ def sanitize_filename_stem(raw_name):
     cleaned = re.sub(r'[<>:"|?*\x00-\x1f]', "_", name).strip(" .")
     if cleaned in ("", ".", ".."):
         return ""
+    if is_reserved_recovery_filename(f"{cleaned}.wav") or cleaned.startswith(RECOVERY_PREFIX):
+        return ""
     return cleaned
 
 
 def unique_recording_paths(base_dir, base_name, armed_indices):
     """Generate non-colliding WAV paths for all armed channels so earlier takes are never overwritten."""
+    if is_reserved_recovery_filename(f"{base_name}_ch1.wav"):
+        raise ValueError(
+            f"Recording name '{base_name}' uses a reserved recovery filename prefix."
+        )
     suffix = ""
     take = 1
     while True:
@@ -149,6 +155,10 @@ def unique_recording_paths(base_dir, base_name, armed_indices):
         collision = False
         for idx in armed_indices:
             fname = f"{base_name}{suffix}_ch{idx + 1}.wav"
+            if is_reserved_recovery_filename(fname):
+                raise ValueError(
+                    f"Recording filename '{fname}' uses a reserved recovery filename prefix."
+                )
             fpath = os.path.join(base_dir, fname)
             if os.path.exists(fpath):
                 collision = True
@@ -174,8 +184,10 @@ from engine import (
     _estimate_delay_tail_frames,
     _estimate_effect_tail_frames,
     decode_pcm_to_mono_float,
+    default_recovered_save_path,
     extract_waveform_peaks,
     find_recoverable_recordings,
+    is_reserved_recovery_filename,
     mix_stereo_chunk,
     pack_recorded_mono,
     recover_recording_to_path,
@@ -2834,6 +2846,17 @@ class Window:
             self._show_info("No Audio Loaded", "Load at least one .wav file before bouncing.")
             return
         out_real = os.path.realpath(out_path)
+        if (
+            os.path.realpath(os.path.dirname(os.path.abspath(out_path)) or ".")
+            == os.path.realpath(BASE_DIR)
+            and is_reserved_recovery_filename(out_path)
+        ):
+            self._show_error(
+                "Invalid Bounce Destination",
+                f"Cannot use the reserved '{RECOVERY_PREFIX}' recovery filename prefix in this folder.\n"
+                "Choose a different output filename.",
+            )
+            return
         for lp in loaded_now:
             if os.path.realpath(lp) == out_real:
                 self._show_error(
@@ -2995,7 +3018,7 @@ class Window:
 
         clicked = box.clickedButton()
         if clicked is save_btn:
-            default_dest = os.path.join(BASE_DIR, fname)
+            default_dest = default_recovered_save_path(recovery_path, BASE_DIR)
             dest, _ = QFileDialog.getSaveFileName(
                 self.root,
                 "Save Recovered Recording",
@@ -3006,18 +3029,30 @@ class Window:
                 if not dest.lower().endswith(".wav"):
                     dest += ".wav"
                 try:
-                    repaired, rec_frames = recover_recording_to_path(recovery_path, dest)
+                    res = recover_recording_to_path(recovery_path, dest, return_details=True)
+                    repaired = res["repaired"]
+                    rec_frames = res["frames"]
+                    archive_warn = res["archive_warning"]
                     self._set_status(f"Recovered recording saved: {os.path.basename(dest)}")
-                    extra = (
-                        f"\n\nReconstructed header ({rec_frames} frames); original interrupted file "
-                        f"preserved at:\n{recovery_path}"
-                        if repaired
-                        else ""
-                    )
-                    self._show_info(
-                        "Recording Recovered",
-                        f"Recovered audio saved to:\n{dest}{extra}",
-                    )
+                    if archive_warn:
+                        QMessageBox.warning(
+                            self.root,
+                            "Recording Saved (Archive Warning)",
+                            f"Recording saved successfully to:\n{dest}\n\n"
+                            f"The original interrupted recording could not be archived "
+                            f"({archive_warn}).\nIt remains at:\n{recovery_path}",
+                        )
+                    else:
+                        extra = (
+                            f"\n\nReconstructed header ({rec_frames} frames); original interrupted file "
+                            f"archived in {os.path.join(folder, 'Recovery Archive')}."
+                            if repaired
+                            else ""
+                        )
+                        self._show_info(
+                            "Recording Recovered",
+                            f"Recovered audio saved to:\n{dest}{extra}",
+                        )
                 except Exception as exc:
                     self._show_error(
                         "Recovery Save Error",

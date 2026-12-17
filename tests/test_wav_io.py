@@ -81,6 +81,7 @@ class TestWavIO(unittest.TestCase):
             with open_wav_write(path, 1, 44100, bit_depth=16, sample_format="pcm") as wf:
                 wf.writeframes(b"\x00\x00" * 10)
             rdr = open_wav_read(path)
+            self.assertFalse(hasattr(rdr, "checkpoint"), "WavReader must not expose writer checkpoint()")
             rdr.close()
             with self.assertRaises(wave.Error):
                 rdr.readframes(4)
