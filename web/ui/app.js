@@ -115,13 +115,22 @@ class MiniDawWebApp {
   }
 
   _initTheme() {
-    const saved = localStorage.getItem('minidaw_web_theme') || 'studio';
+    let saved = 'studio';
+    try {
+      saved = localStorage.getItem('minidaw_web_theme') || 'studio';
+    } catch {
+      saved = 'studio';
+    }
     const sel = document.getElementById('themeSelect');
     const apply = (key) => {
       const valid = key === 'classic' ? 'classic' : 'studio';
       document.documentElement.setAttribute('data-theme', valid);
       sel.value = valid;
-      localStorage.setItem('minidaw_web_theme', valid);
+      try {
+        localStorage.setItem('minidaw_web_theme', valid);
+      } catch {
+        // Ignore storage restrictions in sandboxed/private browsing contexts
+      }
       this._redrawAllCanvases();
     };
     apply(saved);
@@ -719,8 +728,8 @@ class MiniDawWebApp {
 
   _handleMeterSnapshot(m) {
     const now = performance.now();
-    this.playheadSec = m.timeSec || 0;
-    if (this.transportState === 'playing') {
+    if (this.transportState === 'playing' && !this.timeline?.scrubbing) {
+      this.playheadSec = m.timeSec || 0;
       document.getElementById('tcCurrent').textContent = formatTimecode(this.playheadSec);
       this._setStatus(`Playing ${formatTimecode(this.playheadSec)}`);
       this.timeline.setPlayhead(this.playheadSec, true);

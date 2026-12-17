@@ -313,16 +313,22 @@ def as_f64_array(samples):
 
 def f64_ptr(arr):
     """Return ctypes POINTER(c_double) to an array.array('d') buffer."""
+    if not isinstance(arr, array.array) or arr.typecode != "d":
+        raise TypeError("f64_ptr requires array.array('d')")
     return ctypes.cast(arr.buffer_info()[0], _c_double_p)
 
 
 def f32_ptr(arr):
     """Return ctypes POINTER(c_float) to an array.array('f') buffer."""
+    if not isinstance(arr, array.array) or arr.typecode != "f":
+        raise TypeError("f32_ptr requires array.array('f')")
     return ctypes.cast(arr.buffer_info()[0], _c_float_p)
 
 
 def i16_ptr(arr):
     """Return ctypes POINTER(c_int16) to an array.array('h') buffer."""
+    if not isinstance(arr, array.array) or arr.typecode != "h":
+        raise TypeError("i16_ptr requires array.array('h')")
     return ctypes.cast(arr.buffer_info()[0], _c_int16_p)
 
 
@@ -356,4 +362,6 @@ def alloc_u8(n):
 
 def u8_ptr(arr):
     """Return ctypes POINTER(c_uint8) to an array.array('B') buffer."""
+    if not isinstance(arr, array.array) or arr.typecode != "B":
+        raise TypeError("u8_ptr requires array.array('B')")
     return ctypes.cast(arr.buffer_info()[0], _c_uint8_p)

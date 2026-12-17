@@ -14,6 +14,17 @@ class MiniDawWorkletProcessor extends AudioWorkletProcessor {
       { comp: false, chorus: false, trem: false, delay: false },
       { comp: false, chorus: false, trem: false, delay: false },
     ];
+    this.chMix = [
+      { volume: 1.0, mute: false, solo: false },
+      { volume: 1.0, mute: false, solo: false },
+      { volume: 1.0, mute: false, solo: false },
+      { volume: 1.0, mute: false, solo: false },
+    ];
+    this.delayMs = [300.0, 300.0, 300.0, 300.0];
+    this.delayMix = [0.4, 0.4, 0.4, 0.4];
+    this.chorusMaxMs = [20.0, 20.0, 20.0, 20.0];
+    this.chorusMix = [0.5, 0.5, 0.5, 0.5];
+    this.masterGain = 1.0;
     this.maxTrackFrames = 0;
     this.playFrame = 0;
     this.playing = false;
@@ -21,7 +32,9 @@ class MiniDawWorkletProcessor extends AudioWorkletProcessor {
     this.loop = true;
     this.inTail = false;
     this.tailFrames = 0;
-    this.maxTailFrames = Math.floor(sampleRate * 10.0);
+    this.consecutiveSilentFrames = 0;
+    this.silenceCycleFrames = 0;
+    this.maxTailFrames = Math.floor(sampleRate * 15.0);
 
     // Accumulated meters over METER_EVERY_QUANTA so transient peaks aren't missed
     this.meterCounter = 0;
@@ -86,10 +99,29 @@ class MiniDawWorkletProcessor extends AudioWorkletProcessor {
         if (ch >= 0 && ch < NUM_CHANNELS) {
           this.tracks[ch] = null;
           this._recalcMaxFrames();
+          if (this.maxTrackFrames === 0 && (this.playing || this.paused)) {
+            this.playing = false;
+            this.paused = false;
+            this.inTail = false;
+            this.tailFrames = 0;
+            this.consecutiveSilentFrames = 0;
+            this.playFrame = 0;
+            this.engine.resetState();
+            this._emitMeters(true);
+            this.port.postMessage({ type: 'ended' });
+          }
         }
         break;
       }
       case 'setChannelMix': {
+        const ch = msg.ch | 0;
+        if (ch >= 0 && ch < NUM_CHANNELS) {
+          this.chMix[ch] = {
+            volume: Number(msg.volume) || 0,
+            mute: !!msg.mute,
+            solo: !!msg.solo,
+          };
+        }
         this.engine.setChannelMix(
           msg.ch,
           msg.volume,
@@ -118,15 +150,26 @@ class MiniDawWorkletProcessor extends AudioWorkletProcessor {
         if (msg.fx === 'compressor') {
           this.engine.setCompressor(msg.ch, p.thresholdDb, p.ratio, p.attackMs, p.releaseMs, p.makeupDb);
         } else if (msg.fx === 'chorus') {
+          const ch = msg.ch | 0;
+          if (ch >= 0 && ch < NUM_CHANNELS) {
+            this.chorusMaxMs[ch] = (Number(p.baseDelayMs) || 15) + (Number(p.depthMs) || 5);
+            this.chorusMix[ch] = Number(p.mix) || 0;
+          }
           this.engine.setChorus(msg.ch, p.rate, p.depthMs, p.baseDelayMs, p.mix);
         } else if (msg.fx === 'tremolo') {
           this.engine.setTremolo(msg.ch, p.rate, p.depth);
         } else if (msg.fx === 'delay') {
+          const ch = msg.ch | 0;
+          if (ch >= 0 && ch < NUM_CHANNELS) {
+            this.delayMs[ch] = Number(p.delayMs) || 300;
+            this.delayMix[ch] = Number(p.mix) || 0;
+          }
           this.engine.setDelay(msg.ch, p.delayMs, p.feedback, p.mix);
         }
         break;
       }
       case 'setMaster': {
+        this.masterGain = Number(msg.gain) || 0;
         this.engine.setMaster(msg.gain, msg.limiterEnabled, msg.ceilingDb, msg.releaseMs);
         break;
       }
@@ -137,7 +180,9 @@ class MiniDawWorkletProcessor extends AudioWorkletProcessor {
       case 'transport': {
         if (msg.action === 'play') {
           if (typeof msg.timeSec === 'number') {
-            this.playFrame = Math.max(0, Math.min(this.maxTrackFrames, Math.floor(msg.timeSec * sampleRate)));
+            let target = Math.max(0, Math.min(this.maxTrackFrames, Math.floor(msg.timeSec * sampleRate)));
+            if (target >= this.maxTrackFrames) target = 0;
+            this.playFrame = target;
             this.engine.resetState();
           } else if (!this.paused) {
             if (this.playFrame >= this.maxTrackFrames) {
@@ -149,6 +194,7 @@ class MiniDawWorkletProcessor extends AudioWorkletProcessor {
           this.paused = false;
           this.inTail = false;
           this.tailFrames = 0;
+          this.consecutiveSilentFrames = 0;
         } else if (msg.action === 'pause') {
           if (this.playing) {
             this.playing = false;
@@ -160,6 +206,7 @@ class MiniDawWorkletProcessor extends AudioWorkletProcessor {
           this.paused = false;
           this.inTail = false;
           this.tailFrames = 0;
+          this.consecutiveSilentFrames = 0;
           this.playFrame = 0;
           this.engine.resetState();
           this._emitMeters(true);
@@ -168,6 +215,7 @@ class MiniDawWorkletProcessor extends AudioWorkletProcessor {
           this.playFrame = target;
           this.inTail = false;
           this.tailFrames = 0;
+          this.consecutiveSilentFrames = 0;
           this.engine.resetState();
           this._emitMeters(false);
         }
@@ -200,13 +248,28 @@ class MiniDawWorkletProcessor extends AudioWorkletProcessor {
     this.meterCounter = 0;
   }
 
-  _hasTailFx() {
+  _audibleTailCycleMs() {
+    if (this.masterGain <= 0) return 0;
+    let anySolo = false;
     for (let i = 0; i < NUM_CHANNELS; i++) {
-      if (this.tracks[i] && (this.fxEnabled[i].delay || this.fxEnabled[i].chorus)) {
-        return true;
+      if (this.tracks[i] && this.chMix[i].solo) {
+        anySolo = true;
+        break;
       }
     }
-    return false;
+    let maxMs = 0;
+    for (let i = 0; i < NUM_CHANNELS; i++) {
+      if (!this.tracks[i]) continue;
+      const mix = this.chMix[i];
+      if (mix.mute || (anySolo && !mix.solo) || mix.volume <= 0) continue;
+      if (this.fxEnabled[i].delay && this.delayMix[i] > 0 && this.delayMs[i] > maxMs) {
+        maxMs = this.delayMs[i];
+      }
+      if (this.fxEnabled[i].chorus && this.chorusMix[i] > 0 && this.chorusMaxMs[i] > maxMs) {
+        maxMs = this.chorusMaxMs[i];
+      }
+    }
+    return maxMs;
   }
 
   process(_inputs, outputs) {
@@ -221,29 +284,32 @@ class MiniDawWorkletProcessor extends AudioWorkletProcessor {
     }
 
     let activeMask = 0;
+    let finishAfterBlock = false;
+    let enteredTailThisBlock = false;
 
     if (!this.inTail) {
       const start = this.playFrame;
+      const wrapsLoop = this.loop && start + n >= this.maxTrackFrames;
+      const framesBeforeWrap = this.maxTrackFrames - start;
+
       for (let ch = 0; ch < NUM_CHANNELS; ch++) {
         const track = this.tracks[ch];
         if (!track) continue;
         const dst = this.engine.inputViews[ch];
         const trackLen = track.length;
 
-        if (start < trackLen) {
+        if (start < trackLen || wrapsLoop) {
           activeMask |= 1 << ch;
-          const avail = Math.min(n, trackLen - start);
-          for (let j = 0; j < avail; j++) {
-            dst[j] = track[start + j];
-          }
-          if (avail < n) {
-            if (this.loop && this.maxTrackFrames === trackLen) {
-              const rem = n - avail;
-              for (let j = 0; j < rem; j++) {
-                dst[avail + j] = track[j % trackLen];
-              }
-            } else {
-              for (let j = avail; j < n; j++) dst[j] = 0.0;
+          if (!wrapsLoop) {
+            const avail = Math.min(n, trackLen - start);
+            for (let j = 0; j < avail; j++) {
+              dst[j] = track[start + j];
+            }
+            for (let j = avail; j < n; j++) dst[j] = 0.0;
+          } else {
+            for (let j = 0; j < n; j++) {
+              const idx = j < framesBeforeWrap ? start + j : (j - framesBeforeWrap) % this.maxTrackFrames;
+              dst[j] = idx < trackLen ? track[idx] : 0.0;
             }
           }
         } else if (this.fxEnabled[ch].delay || this.fxEnabled[ch].chorus) {
@@ -256,20 +322,18 @@ class MiniDawWorkletProcessor extends AudioWorkletProcessor {
       if (this.playFrame >= this.maxTrackFrames) {
         if (this.loop) {
           this.playFrame = this.playFrame % this.maxTrackFrames;
-        } else if (this._hasTailFx()) {
-          this.playFrame = this.maxTrackFrames;
-          this.inTail = true;
-          this.tailFrames = 0;
         } else {
-          this.playFrame = 0;
-          this.playing = false;
-          this.paused = false;
-          this.engine.resetState();
-          outL.fill(0);
-          if (outR !== outL) outR.fill(0);
-          this._emitMeters(true);
-          this.port.postMessage({ type: 'ended' });
-          return true;
+          const tailMs = this._audibleTailCycleMs();
+          if (tailMs > 0) {
+            this.playFrame = this.maxTrackFrames;
+            this.inTail = true;
+            this.tailFrames = 0;
+            this.consecutiveSilentFrames = 0;
+            this.silenceCycleFrames = Math.ceil((tailMs * sampleRate) / 1000.0) + n;
+            enteredTailThisBlock = true;
+          } else {
+            finishAfterBlock = true;
+          }
         }
       }
     } else {
@@ -301,13 +365,29 @@ class MiniDawWorkletProcessor extends AudioWorkletProcessor {
     if (m[10] > this.accMPk[0]) this.accMPk[0] = m[10];
     if (m[11] > this.accMPk[1]) this.accMPk[1] = m[11];
 
-    if (this.inTail) {
-      const silent = this.engine.isBlockSilent(n, 2e-4);
-      if (silent || this.tailFrames >= this.maxTailFrames) {
+    if (finishAfterBlock) {
+      this.playFrame = 0;
+      this.playing = false;
+      this.paused = false;
+      this.engine.resetState();
+      this._emitMeters(true);
+      this.port.postMessage({ type: 'ended' });
+      return true;
+    }
+
+    if (this.inTail && !enteredTailThisBlock) {
+      const silent = this.engine.isBlockSilent(n, 1.2e-4);
+      if (silent) {
+        this.consecutiveSilentFrames += n;
+      } else {
+        this.consecutiveSilentFrames = 0;
+      }
+      if (this.consecutiveSilentFrames >= this.silenceCycleFrames || this.tailFrames >= this.maxTailFrames) {
         this.inTail = false;
         this.playing = false;
         this.paused = false;
         this.playFrame = 0;
+        this.consecutiveSilentFrames = 0;
         this.engine.resetState();
         this._emitMeters(true);
         this.port.postMessage({ type: 'ended' });

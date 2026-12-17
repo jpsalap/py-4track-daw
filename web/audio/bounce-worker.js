@@ -37,6 +37,7 @@ self.onmessage = async (ev) => {
     // Apply snapshot to fresh offline engine
     let hasTailFx = false;
     const anySolo = channels.some((c) => c.solo);
+    let maxTailCycleMs = 0;
     for (let i = 0; i < 4; i++) {
       const c = channels[i];
       engine.setChannelMix(i, c.volume, c.pan, c.mute, c.solo, c.polarityInvert);
@@ -59,9 +60,17 @@ self.onmessage = async (ev) => {
       engine.setTremolo(i, c.fx.tremolo.rate, c.fx.tremolo.depth);
       engine.setDelay(i, c.fx.delay.delayMs, c.fx.delay.feedback, c.fx.delay.mix);
 
-      const isAudible = !c.mute && (!anySolo || c.solo) && c.volume > 0;
-      if (tracks[i] && isAudible && (c.fx.delay.enabled || c.fx.chorus.enabled)) {
-        hasTailFx = true;
+      const isAudible = !c.mute && (!anySolo || c.solo) && c.volume > 0 && master.gain > 0;
+      if (tracks[i] && isAudible) {
+        if (c.fx.delay.enabled && c.fx.delay.mix > 0) {
+          hasTailFx = true;
+          if (c.fx.delay.delayMs > maxTailCycleMs) maxTailCycleMs = c.fx.delay.delayMs;
+        }
+        if (c.fx.chorus.enabled && c.fx.chorus.mix > 0) {
+          hasTailFx = true;
+          const chorusMs = c.fx.chorus.baseDelayMs + c.fx.chorus.depthMs;
+          if (chorusMs > maxTailCycleMs) maxTailCycleMs = chorusMs;
+        }
       }
     }
     engine.setMaster(master.gain, master.limiterEnabled, master.ceilingDb, master.releaseMs);
@@ -107,11 +116,12 @@ self.onmessage = async (ev) => {
       }
     }
 
-    // Ring out delay/chorus tail up to 12 seconds until silent
-    if (hasTailFx) {
-      const maxTailFrames = Math.floor(sampleRate * 12.0);
+    // Ring out delay/chorus tail up to 15 seconds until a full uninterrupted delay cycle is silent
+    if (hasTailFx && maxTailCycleMs > 0) {
+      const maxTailFrames = Math.floor(sampleRate * 15.0);
+      const silenceCycleFrames = Math.ceil((maxTailCycleMs * sampleRate) / 1000.0) + BLOCK_SIZE;
       let tailFrames = 0;
-      let quietBlocks = 0;
+      let consecutiveSilentFrames = 0;
       while (tailFrames < maxTailFrames) {
         let activeMask = 0;
         for (let i = 0; i < 4; i++) {
@@ -121,18 +131,19 @@ self.onmessage = async (ev) => {
           }
         }
         engine.processBlock(BLOCK_SIZE, activeMask, false);
-        if (engine.isBlockSilent(BLOCK_SIZE, 1.5e-4)) {
-          quietBlocks += 1;
-          if (quietBlocks >= 2) break;
-        } else {
-          quietBlocks = 0;
-        }
         const byteLen = engine.bouncePack(BLOCK_SIZE, format.bitDepth, format.isFloat, format.ditherTpdf);
         const copy = new Uint8Array(byteLen);
         copy.set(engine.packBuf.subarray(0, byteLen));
         chunks.push(copy);
         tailFrames += BLOCK_SIZE;
         totalFramesWritten += BLOCK_SIZE;
+
+        if (engine.isBlockSilent(BLOCK_SIZE, 1.2e-4)) {
+          consecutiveSilentFrames += BLOCK_SIZE;
+          if (consecutiveSilentFrames >= silenceCycleFrames) break;
+        } else {
+          consecutiveSilentFrames = 0;
+        }
       }
     }
 

@@ -4,9 +4,12 @@ import array
 import ctypes
 import math
 import os
+import queue
 import random
 import re
+import shutil
 import sys
+import tempfile
 import threading
 import time
 import wave
@@ -18,25 +21,36 @@ try:
 except Exception:
     _dsp = None
 
-from PySide6.QtCore import QEvent, QObject, QRect, QSettings, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QActionGroup, QFont, QKeySequence
-from PySide6.QtWidgets import (
-    QApplication,
-    QFileDialog,
-    QFrame,
-    QGridLayout,
-    QHBoxLayout,
-    QLabel,
-    QLineEdit,
-    QMainWindow,
-    QMessageBox,
-    QProgressBar,
-    QPushButton,
-    QSizePolicy,
-    QSplitter,
-    QVBoxLayout,
-    QWidget,
-)
+try:
+    from PySide6.QtCore import QEvent, QObject, QRect, QSettings, Qt, QTimer, Signal
+    from PySide6.QtGui import QAction, QActionGroup, QFont, QKeySequence
+    from PySide6.QtWidgets import (
+        QApplication,
+        QFileDialog,
+        QFrame,
+        QGridLayout,
+        QHBoxLayout,
+        QLabel,
+        QLineEdit,
+        QMainWindow,
+        QMessageBox,
+        QProgressBar,
+        QPushButton,
+        QSizePolicy,
+        QSplitter,
+        QVBoxLayout,
+        QWidget,
+    )
+
+    _PYSIDE6_IMPORT_ERROR = None
+except Exception as _qt_exc:
+    _PYSIDE6_IMPORT_ERROR = _qt_exc
+    QObject = object  # type: ignore[assignment,misc]
+    QMainWindow = object  # type: ignore[assignment,misc]
+
+    def Signal(*_args, **_kwargs):  # type: ignore[no-redef]
+        return None
+
 
 try:
     import pyaudio
@@ -53,23 +67,32 @@ from MasterLimiter import MasterLimiterProcessor
 from themes import THEMES, get_theme
 from Tremolo import TremoloProcessor, TremoloWindow
 from wav_io import open_wav_read, open_wav_write
-from ui_widgets import (
-    MAX_FADER_DB,
-    MIN_FADER_DB,
-    ChannelFileWell,
-    ChannelMeter,
-    FaderBadge,
-    FaderWithScale,
-    InsertSlotWidget,
-    MeterScaleTicks,
-    PanSlider,
-    PeakReadout,
-    TogglePadButton,
-    TransportButton,
-    WaveformTimeline,
-    format_peak_db,
-    format_timecode,
-)
+
+if _PYSIDE6_IMPORT_ERROR is None:
+    from ui_widgets import (
+        MAX_FADER_DB,
+        MIN_FADER_DB,
+        ChannelFileWell,
+        ChannelMeter,
+        FaderBadge,
+        FaderWithScale,
+        InsertSlotWidget,
+        MeterScaleTicks,
+        PanSlider,
+        PeakReadout,
+        TogglePadButton,
+        TransportButton,
+        WaveformTimeline,
+        format_peak_db,
+        format_timecode,
+    )
+else:
+    MAX_FADER_DB = 6.0
+    MIN_FADER_DB = -60.0
+
+    def format_timecode(seconds):  # type: ignore[no-redef]
+        sec = max(0, int(seconds))
+        return f"{sec // 60:02d}:{sec % 60:02d}"
 
 if getattr(sys, "frozen", False):
     BASE_DIR = os.path.join(os.path.expanduser("~"), "Music", "Mini-DAW")
@@ -143,16 +166,91 @@ def unique_recording_paths(base_dir, base_name, armed_indices):
         suffix = f"_{take}"
 
 
+def _audible_tail_indices(snapshots, master_gain=1.0):
+    """Return indices of loaded, audible channels with any tail-producing FX (Delay or Chorus)."""
+    if float(master_gain) <= 0.0:
+        return []
+    any_solo = any(s.solo for s in snapshots)
+    return [
+        idx
+        for idx, s in enumerate(snapshots)
+        if s.filepath
+        and (s.delay_enabled or s.chorus_enabled)
+        and (not s.mute)
+        and (not any_solo or s.solo)
+        and s.volume > 0.0
+    ]
+
+
+def _estimate_effect_tail_frames(
+    tail_indices, snapshots, session_rate, step_frames, offline_procs=None, max_tail_sec=15.0
+):
+    """Compute (silence_cycle_frames, max_tail_frames) across Delay and Chorus tails.
+
+    ``silence_cycle_frames`` is the uninterrupted silence duration required before
+    terminating tail ring-out early (at least one full delay/chorus cycle + one step),
+    preventing premature cutoff of sparse feedback echoes or fully-wet chorus impulses.
+    """
+    max_cycle_ms = 0.0
+    max_total_frames = 0
+    has_delay = False
+    cap_frames = max(step_frames, int(session_rate * max_tail_sec))
+
+    for idx in tail_indices:
+        snap = snapshots[idx]
+        if offline_procs is not None:
+            chorus_proc = offline_procs[idx][1]
+            delay_proc = offline_procs[idx][3]
+        else:
+            chorus_proc = snap.chorus
+            delay_proc = snap.delay
+
+        if snap.chorus_enabled and chorus_proc is not None:
+            _r, depth_ms, base_ms, mix = chorus_proc.get_params()
+            if mix > 0.0:
+                chorus_ms = base_ms + depth_ms
+                if chorus_ms > max_cycle_ms:
+                    max_cycle_ms = chorus_ms
+                c_frames = int(math.ceil(chorus_ms * session_rate / 1000.0)) + step_frames * 2
+                if c_frames > max_total_frames:
+                    max_total_frames = c_frames
+
+        if snap.delay_enabled and delay_proc is not None:
+            delay_ms, fb, mix = delay_proc.get_params()
+            if mix > 0.0:
+                has_delay = True
+                if delay_ms > max_cycle_ms:
+                    max_cycle_ms = delay_ms
+                cycle_frames = max(1, int(math.ceil(delay_ms * session_rate / 1000.0)))
+                if fb <= 1e-3:
+                    cycles = 2
+                else:
+                    cycles = max(2, int(math.ceil(math.log(1e-4) / math.log(min(0.99, fb)))) + 1)
+                est = min(cap_frames, cycle_frames * cycles + step_frames)
+                if est > max_total_frames:
+                    max_total_frames = est
+
+    if max_cycle_ms <= 0.0:
+        return 0, 0
+
+    silence_cycle_frames = int(math.ceil(max_cycle_ms * session_rate / 1000.0)) + step_frames
+    if has_delay:
+        tail_frames = max(int(session_rate * 2.5), silence_cycle_frames * 2, max_total_frames)
+    else:
+        tail_frames = max(silence_cycle_frames, max_total_frames)
+    return silence_cycle_frames, min(cap_frames, tail_frames)
+
+
 def _estimate_delay_tail_frames(delay_procs, session_rate, step_frames, max_tail_sec=15.0):
-    """Compute (min_tail_frames, max_tail_frames) accounting for delay time and feedback decay."""
+    """Compute (silence_cycle_frames, max_tail_frames) for Delay processors."""
     max_delay_ms = 0.0
     max_total_frames = 0
-    cap_frames = int(session_rate * max_tail_sec)
+    cap_frames = max(step_frames, int(session_rate * max_tail_sec))
     for proc in delay_procs:
         delay_ms, fb, _mix = proc.get_params()
         if delay_ms > max_delay_ms:
             max_delay_ms = delay_ms
-        cycle_frames = max(1, int(delay_ms * session_rate / 1000.0))
+        cycle_frames = max(1, int(math.ceil(delay_ms * session_rate / 1000.0)))
         if fb <= 1e-3:
             cycles = 2
         else:
@@ -160,9 +258,364 @@ def _estimate_delay_tail_frames(delay_procs, session_rate, step_frames, max_tail
         est = min(cap_frames, cycle_frames * cycles + step_frames)
         if est > max_total_frames:
             max_total_frames = est
-    min_tail_frames = int(max_delay_ms * session_rate / 1000.0) + step_frames
+    min_tail_frames = int(math.ceil(max_delay_ms * session_rate / 1000.0)) + step_frames
     tail_frames = max(int(session_rate * 2.5), min_tail_frames * 2, max_total_frames)
     return min_tail_frames, min(cap_frames, tail_frames)
+
+
+class StreamingWavRecorder:
+    """Bounded-memory background disk WAV recorder with atomic finalization."""
+
+    def __init__(self, out_dir, sample_rate, cap_fmt, bit_depth, sample_format, max_queue=64):
+        os.makedirs(out_dir, exist_ok=True)
+        self._out_dir = out_dir
+        self._sample_rate = int(sample_rate)
+        self._cap_fmt = cap_fmt
+        self._bit_depth = int(bit_depth)
+        self._sample_format = sample_format
+        self._queue = queue.Queue(maxsize=max_queue)
+        self._error = None
+        self._bytes_written = 0
+        self._closed = False
+
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=".minidaw_rec_", suffix=".tmp.wav", dir=out_dir
+        )
+        os.close(fd)
+        self._tmp_path = tmp_path
+        self._wf = open_wav_write(
+            tmp_path, 1, self._sample_rate, bit_depth=self._bit_depth, sample_format=self._sample_format
+        )
+        self._thread = threading.Thread(
+            target=self._writer_loop, name="MixerRecDiskWriter", daemon=False
+        )
+        self._thread.start()
+
+    @property
+    def tmp_path(self):
+        return self._tmp_path
+
+    def write(self, raw_chunk):
+        if self._error is not None:
+            raise self._error
+        if raw_chunk:
+            self._queue.put(raw_chunk)
+
+    def _writer_loop(self):
+        try:
+            while True:
+                chunk = self._queue.get()
+                if chunk is None:
+                    break
+                packed = pack_recorded_mono(
+                    chunk, self._cap_fmt, self._bit_depth, self._sample_format
+                )
+                if packed:
+                    self._wf.writeframes(packed)
+                    self._bytes_written += len(packed)
+        except Exception as exc:
+            self._error = exc
+        finally:
+            try:
+                self._wf.close()
+            except Exception as close_exc:
+                if self._error is None:
+                    self._error = close_exc
+
+    def finish(self, out_paths=None):
+        """Flush queued audio, close temp WAV, and atomically publish to out_paths."""
+        if not self._closed:
+            self._closed = True
+            self._queue.put(None)
+            self._thread.join()
+
+        if self._error is not None:
+            if self._bytes_written == 0:
+                self._remove_tmp_quietly()
+            raise self._error
+
+        if self._bytes_written == 0 or not out_paths:
+            self._remove_tmp_quietly()
+            return 0
+
+        primary = out_paths[0]
+        os.replace(self._tmp_path, primary)
+        self._tmp_path = None
+        for extra_path in out_paths[1:]:
+            extra_dir = os.path.dirname(os.path.abspath(extra_path)) or "."
+            fd, copy_tmp = tempfile.mkstemp(
+                prefix=".minidaw_rec_dup_", suffix=".tmp.wav", dir=extra_dir
+            )
+            os.close(fd)
+            try:
+                shutil.copy2(primary, copy_tmp)
+                os.replace(copy_tmp, extra_path)
+            except Exception:
+                try:
+                    if os.path.exists(copy_tmp):
+                        os.remove(copy_tmp)
+                except OSError:
+                    pass
+                raise
+        return self._bytes_written
+
+    def abort(self):
+        """Stop writer thread; delete empty temp file or preserve non-empty recovery file."""
+        if not self._closed:
+            self._closed = True
+            self._queue.put(None)
+            self._thread.join()
+        if self._bytes_written == 0:
+            self._remove_tmp_quietly()
+            return None
+        return self._tmp_path
+
+    def _remove_tmp_quietly(self):
+        if self._tmp_path and os.path.exists(self._tmp_path):
+            try:
+                os.remove(self._tmp_path)
+            except OSError:
+                pass
+            self._tmp_path = None
+
+
+def render_offline_bounce(
+    channel_states,
+    out_path,
+    master_gain=1.0,
+    bit_depth=16,
+    sample_format="pcm",
+    use_dither=True,
+    master_limiter=None,
+    default_rate=44100,
+    stop_event=None,
+    on_progress=None,
+):
+    """Render an offline stereo mix atomically via temp file + os.replace().
+
+    Pre-existing files at ``out_path`` are never modified or deleted if the bounce is
+    cancelled or encounters an error.
+    """
+    wav_handles = [None] * len(channel_states)
+    readers = [None] * len(channel_states)
+    use_c = _dsp is not None and _dsp.AVAILABLE
+    use_np = (not use_c) and (_dsp is not None and _dsp.USE_NUMPY)
+    chunk_size = 65536 if (use_c or use_np) else 4096
+    tail_step = 4096
+
+    sample_format = "float" if sample_format == "float" else "pcm"
+    if sample_format == "float":
+        bit_depth = 32
+    else:
+        bit_depth = int(bit_depth)
+        if bit_depth not in (16, 24, 32):
+            bit_depth = 16
+    sampwidth = bit_depth // 8
+    use_dither = (sample_format == "pcm") and bool(use_dither) and (bit_depth < 32)
+    dither_rng = ctypes.c_uint64(
+        (time.time_ns() ^ 0xA0761D6478BD642F) & 0xFFFFFFFFFFFFFFFF or 1
+    )
+
+    tmp_path = None
+    try:
+        offline_limiter = master_limiter.clone_for_offline() if master_limiter is not None else None
+        session_rate = None
+        snapshots = [ch.snapshot() for ch in channel_states]
+        offline_procs = [ch.clone_processors_for_offline() for ch in channel_states]
+        frozen_master_gain = float(master_gain)
+
+        out_real = os.path.realpath(out_path)
+        for idx, snap in enumerate(snapshots):
+            if snap.filepath:
+                if os.path.realpath(snap.filepath) == out_real:
+                    raise ValueError(
+                        "Cannot overwrite a WAV file that is currently loaded in a channel."
+                    )
+                wf = open_wav_read(snap.filepath)
+                wav_handles[idx] = wf
+                fr = wf.getframerate()
+                if fr > 0 and (session_rate is None or fr > session_rate):
+                    session_rate = fr
+
+        if session_rate is None:
+            session_rate = int(default_rate)
+
+        for idx, wf in enumerate(wav_handles):
+            if wf is not None:
+                readers[idx] = StreamingWavReader(wf, session_rate)
+
+        total_frames = 0
+        for wf in wav_handles:
+            if wf is None:
+                continue
+            fr = max(1, wf.getframerate())
+            scaled = int(round(wf.getnframes() * (session_rate / float(fr))))
+            if scaled > total_frames:
+                total_frames = scaled
+
+        tail_indices_init = _audible_tail_indices(snapshots, frozen_master_gain)
+        if tail_indices_init:
+            est_cycle_frames, _est_max_tail = _estimate_effect_tail_frames(
+                tail_indices_init,
+                snapshots,
+                session_rate,
+                tail_step,
+                offline_procs=offline_procs,
+            )
+            total_frames += est_cycle_frames
+        total_frames = max(1, total_frames)
+
+        frames_written = 0
+        last_prog_time = 0.0
+        last_prog_pct = -1
+        tail_frames_remaining = 0
+        silence_cycle_frames = 0
+        consecutive_silent_frames = 0
+        in_tail = False
+        tail_peaks = [0.0, 0.0]
+        frame_bytes = 2 * sampwidth
+        out_fmt_arg = "float32" if sample_format == "float" else "pcm"
+
+        out_dir = os.path.dirname(os.path.abspath(out_path)) or "."
+        os.makedirs(out_dir, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=".minidaw_bounce_", suffix=".tmp.wav", dir=out_dir
+        )
+        os.close(fd)
+
+        cancelled = False
+        fx_pool = (
+            ThreadPoolExecutor(max_workers=4, thread_name_prefix="BounceFX")
+            if (use_c or use_np)
+            else None
+        )
+        try:
+            with open_wav_write(
+                tmp_path, 2, int(session_rate), bit_depth=bit_depth, sample_format=sample_format
+            ) as bounce_wf:
+                while True:
+                    if stop_event is not None and stop_event.is_set():
+                        cancelled = True
+                        break
+                    chunks = [[] for _ in range(len(channel_states))]
+                    any_data = False
+
+                    for idx, rdr in enumerate(readers):
+                        if rdr is None:
+                            continue
+                        mono = rdr.read(chunk_size)
+                        if len(mono) == 0:
+                            continue
+                        any_data = True
+                        chunks[idx] = mono
+
+                    if not any_data:
+                        if not in_tail:
+                            if not tail_indices_init:
+                                break
+                            silence_cycle_frames, tail_frames_remaining = _estimate_effect_tail_frames(
+                                tail_indices_init,
+                                snapshots,
+                                session_rate,
+                                tail_step,
+                                offline_procs=offline_procs,
+                            )
+                            if tail_frames_remaining <= 0:
+                                break
+                            in_tail = True
+                            consecutive_silent_frames = 0
+                        if tail_frames_remaining <= 0:
+                            break
+                        tail_chunk_len = min(tail_step, tail_frames_remaining)
+                        tail_frames_remaining -= tail_chunk_len
+                        if use_c:
+                            zero_chunk = _dsp.alloc_f64(tail_chunk_len)
+                        elif use_np:
+                            zero_chunk = _dsp.alloc_np_f64(tail_chunk_len)
+                        else:
+                            zero_chunk = [0.0] * tail_chunk_len
+                        for idx in tail_indices_init:
+                            chunks[idx] = zero_chunk
+
+                    pcm_bytes = mix_stereo_chunk(
+                        chunks,
+                        snapshots,
+                        session_rate,
+                        offline_processors=offline_procs,
+                        master_gain=frozen_master_gain,
+                        out_master_peaks=tail_peaks if in_tail else None,
+                        fx_executor=fx_pool,
+                        out_bit_depth=bit_depth,
+                        dither_tpdf=use_dither,
+                        dither_rng=dither_rng,
+                        master_limiter=offline_limiter,
+                        out_format=out_fmt_arg,
+                        clamp_float=False,
+                    )
+                    if pcm_bytes:
+                        block_frames = len(pcm_bytes) // frame_bytes
+                        bounce_wf.writeframes(pcm_bytes)
+                        frames_written += block_frames
+
+                        if in_tail:
+                            if max(tail_peaks[0], tail_peaks[1]) < 1.2e-4:
+                                consecutive_silent_frames += block_frames
+                                if consecutive_silent_frames >= silence_cycle_frames:
+                                    break
+                            else:
+                                consecutive_silent_frames = 0
+
+                        if on_progress is not None:
+                            now = time.monotonic()
+                            frac = min(0.99, frames_written / float(total_frames))
+                            pct = int(frac * 100)
+                            if (pct - last_prog_pct >= 2 or now - last_prog_time >= 0.05) and pct != last_prog_pct:
+                                last_prog_pct = pct
+                                last_prog_time = now
+                                on_progress(frac, pct)
+        finally:
+            if fx_pool is not None:
+                fx_pool.shutdown(wait=True)
+
+        if cancelled:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            return {
+                "cancelled": True,
+                "frames_written": 0,
+                "session_rate": int(session_rate),
+                "bit_depth": bit_depth,
+                "sample_format": sample_format,
+                "use_dither": use_dither,
+            }
+
+        os.replace(tmp_path, out_path)
+        tmp_path = None
+        return {
+            "cancelled": False,
+            "frames_written": frames_written,
+            "session_rate": int(session_rate),
+            "bit_depth": bit_depth,
+            "sample_format": sample_format,
+            "use_dither": use_dither,
+        }
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+    finally:
+        for wf in wav_handles:
+            if wf is not None:
+                try:
+                    wf.close()
+                except Exception:
+                    pass
 
 
 # Backward-compatible alias
@@ -1367,11 +1820,17 @@ class ChannelState:
         with self._lock:
             self._rec_armed = bool(enabled)
 
+    _VALID_EFFECTS = ("delay", "tremolo", "chorus", "compressor")
+
     def set_effect_enabled(self, effect_name, enabled):
+        if effect_name not in self._VALID_EFFECTS:
+            raise ValueError(f"Unknown effect: {effect_name!r}")
         with self._lock:
             setattr(self, f"_{effect_name}_enabled", bool(enabled))
 
     def get_processor(self, effect_name):
+        if effect_name not in self._VALID_EFFECTS:
+            raise ValueError(f"Unknown effect: {effect_name!r}")
         return getattr(self, effect_name)
 
     def reset_effects(self):
@@ -1516,6 +1975,10 @@ class Window:
     ]
 
     def __init__(self, start_mainloop=True):
+        if _PYSIDE6_IMPORT_ERROR is not None:
+            raise ImportError(
+                "PySide6 is required to launch the Mini-DAW GUI"
+            ) from _PYSIDE6_IMPORT_ERROR
         self.buffer = 1024
         self.bitdepth = 16
         self.rec_bitdepth = 16
@@ -1540,6 +2003,7 @@ class Window:
         self._pause_event = threading.Event()
         self._pause_event.set()
         self._active_thread = None
+        self._transport_gen = 0
         self.playing = False
         self.paused = False
         self.recording = False
@@ -3261,8 +3725,17 @@ class Window:
                 return
             self.playing = True
             self.paused = False
+            self._transport_gen += 1
+            session_gen = self._transport_gen
             self._stop_event.clear()
             self._pause_event.set()
+            t = threading.Thread(
+                target=self._play_worker,
+                args=(session_gen,),
+                name="MixerPlayThread",
+                daemon=True,
+            )
+            self._active_thread = t
 
         for ch in self.channel_states:
             ch.reset_effects()
@@ -3272,8 +3745,6 @@ class Window:
         self._set_status("Playing...")
         self._ui_call(self._set_pause_lit, False)
         self._ui_call(self._set_play_lit, True)
-        t = threading.Thread(target=self._play_worker, name="MixerPlayThread", daemon=True)
-        self._active_thread = t
         t.start()
 
     def press_pause(self):
@@ -3300,21 +3771,10 @@ class Window:
 
     @staticmethod
     def _audible_delay_indices(snapshots, master_gain=1.0):
-        """Return indices of loaded, audible channels that have Delay enabled."""
-        if float(master_gain) <= 0.0:
-            return []
-        any_solo = any(s.solo for s in snapshots)
-        return [
-            idx
-            for idx, s in enumerate(snapshots)
-            if s.filepath
-            and s.delay_enabled
-            and (not s.mute)
-            and (not any_solo or s.solo)
-            and s.volume > 0.0
-        ]
+        """Return indices of loaded, audible channels with tail-producing FX (Delay or Chorus)."""
+        return _audible_tail_indices(snapshots, master_gain=master_gain)
 
-    def _play_worker(self):
+    def _play_worker(self, session_gen=None):
         pa = None
         stream = None
         wav_handles = [None] * 4
@@ -3346,7 +3806,7 @@ class Window:
                     readers[idx] = StreamingWavReader(wf, session_rate)
 
             def _apply_seek(target_sec):
-                nonlocal frames_played, in_tail, tail_frames_remaining, tail_frames_emitted
+                nonlocal frames_played, in_tail, tail_frames_remaining, silence_cycle_frames, consecutive_silent_frames
                 for rdr in readers:
                     if rdr is not None:
                         rdr.seek(target_sec)
@@ -3357,13 +3817,14 @@ class Window:
                 frames_played = int(round(target_sec * session_rate))
                 in_tail = False
                 tail_frames_remaining = 0
-                tail_frames_emitted = 0
+                silence_cycle_frames = 0
+                consecutive_silent_frames = 0
 
             frames_played = 0
             last_ui_update = 0.0
             tail_frames_remaining = 0
-            tail_frames_emitted = 0
-            min_tail_frames = 0
+            silence_cycle_frames = 0
+            consecutive_silent_frames = 0
             in_tail = False
             chunk_levels = [0.0, 0.0, 0.0, 0.0]
             master_levels = [0.0, 0.0]
@@ -3436,27 +3897,31 @@ class Window:
 
                 if not any_data:
                     if not in_tail:
-                        delay_indices = self._audible_delay_indices(snapshots, master_gain)
-                        if not delay_indices:
+                        tail_indices = _audible_tail_indices(snapshots, master_gain)
+                        if not tail_indices:
                             print("Audio ended")
                             break
-                        in_tail = True
-                        min_tail_frames, tail_frames_remaining = _estimate_delay_tail_frames(
-                            [snapshots[i].delay for i in delay_indices],
+                        silence_cycle_frames, tail_frames_remaining = _estimate_effect_tail_frames(
+                            tail_indices,
+                            snapshots,
                             session_rate,
                             self.buffer,
                         )
+                        if tail_frames_remaining <= 0:
+                            print("Audio ended")
+                            break
+                        in_tail = True
+                        consecutive_silent_frames = 0
                     if tail_frames_remaining <= 0:
                         print("Audio ended")
                         break
                     tail_chunk_len = min(self.buffer, tail_frames_remaining)
                     tail_frames_remaining -= tail_chunk_len
-                    tail_frames_emitted += tail_chunk_len
-                    delay_indices = self._audible_delay_indices(snapshots, master_gain)
-                    if not delay_indices:
+                    tail_indices = _audible_tail_indices(snapshots, master_gain)
+                    if not tail_indices:
                         print("Audio ended")
                         break
-                    for idx in delay_indices:
+                    for idx in tail_indices:
                         chunks[idx] = [0.0] * tail_chunk_len
 
                 active_limiter = (
@@ -3481,17 +3946,22 @@ class Window:
                     chunk_levels, master_levels, chunk_true_peaks, master_true_peaks
                 )
 
-                if in_tail and tail_frames_emitted > min_tail_frames and pcm_bytes:
-                    if max(master_true_peaks[0], master_true_peaks[1]) < 1.2e-4:
-                        print("Audio ended")
-                        break
-
                 if pcm_bytes:
+                    block_frames = len(pcm_bytes) // out_frame_bytes
                     stream.write(pcm_bytes)
-                    frames_played += len(pcm_bytes) // out_frame_bytes
+                    frames_played += block_frames
                     with self._seek_lock:
                         if self._pending_seek_sec is None and not self._stop_event.is_set():
                             self._playhead_sec = frames_played / float(session_rate)
+
+                    if in_tail:
+                        if max(master_true_peaks[0], master_true_peaks[1]) < 1.2e-4:
+                            consecutive_silent_frames += block_frames
+                            if consecutive_silent_frames >= silence_cycle_frames:
+                                print("Audio ended")
+                                break
+                        else:
+                            consecutive_silent_frames = 0
 
                 now = time.monotonic()
                 if now - last_ui_update >= 0.25 and not self._stop_event.is_set():
@@ -3535,11 +4005,13 @@ class Window:
                 except Exception:
                     pass
             with self._state_lock:
+                is_current = session_gen is None or session_gen == self._transport_gen
+                if is_current:
+                    self._ui_call(self._set_play_lit, False)
+                    self._ui_call(self._set_pause_lit, False)
                 self.playing = False
                 self.paused = False
             self._pause_event.set()
-            self._ui_call(self._set_play_lit, False)
-            self._ui_call(self._set_pause_lit, False)
 
     # ---------- Recording (Multithreaded, with Overdub Support) ----------
 
@@ -3590,7 +4062,22 @@ class Window:
             if self.playing or self.recording or self.bouncing:
                 return
             self.recording = True
+            self._transport_gen += 1
+            session_gen = self._transport_gen
             self._stop_event.clear()
+            t = threading.Thread(
+                target=self._rec_worker,
+                args=(
+                    armed_indices,
+                    base_name,
+                    self.rec_bitdepth,
+                    self.rec_sample_format,
+                    session_gen,
+                ),
+                name="MixerRecThread",
+                daemon=False,
+            )
+            self._active_thread = t
 
         for ch in self.channel_states:
             ch.reset_effects()
@@ -3599,22 +4086,17 @@ class Window:
 
         self._set_status("Recording 00:00")
         self._ui_call(self._set_rec_lit, True)
-        t = threading.Thread(
-            target=self._rec_worker,
-            args=(armed_indices, base_name, self.rec_bitdepth, self.rec_sample_format),
-            name="MixerRecThread",
-            daemon=True,
-        )
-        self._active_thread = t
         t.start()
 
-    def _rec_worker(self, armed_indices, base_name, rec_bitdepth=16, rec_sample_format="pcm"):
+    def _rec_worker(
+        self, armed_indices, base_name, rec_bitdepth=16, rec_sample_format="pcm", session_gen=None
+    ):
         pa = None
         in_stream = None
         out_stream = None
         wav_handles = [None] * 4
         readers = [None] * 4
-        recorded_frames = []
+        recorder = None
 
         try:
             rec_sfmt = "float" if rec_sample_format == "float" else "pcm"
@@ -3625,6 +4107,9 @@ class Window:
             pa = pyaudio.PyAudio()
             in_stream, session_rate, cap_fmt, in_frame_bytes = self._open_input_stream(
                 pa, session_rate, rec_bd, rec_sfmt
+            )
+            recorder = StreamingWavRecorder(
+                BASE_DIR, session_rate, cap_fmt, rec_bd, rec_sfmt
             )
 
             has_overdub = False
@@ -3662,8 +4147,8 @@ class Window:
             last_ui_update = 0.0
             overdub_in_tail = False
             overdub_tail_rem = 0
-            overdub_tail_emitted = 0
-            overdub_min_tail = 0
+            overdub_silence_cycle = 0
+            overdub_consec_silent = 0
             armed_set = set(armed_indices)
             chunk_levels = [0.0, 0.0, 0.0, 0.0]
             master_levels = [0.0, 0.0]
@@ -3681,7 +4166,7 @@ class Window:
 
             while not self._stop_event.is_set():
                 raw_in = in_stream.read(self.buffer, exception_on_overflow=False)
-                recorded_frames.append(raw_in)
+                recorder.write(raw_in)
                 frames_recorded += len(raw_in) // in_frame_bytes
 
                 if cap_fmt == "float32":
@@ -3750,28 +4235,32 @@ class Window:
                     close_overdub = False
                     if not any_data:
                         if not overdub_in_tail:
-                            delay_indices = self._audible_delay_indices(snapshots, master_gain)
-                            if not delay_indices:
+                            tail_indices = _audible_tail_indices(snapshots, master_gain)
+                            if not tail_indices:
                                 close_overdub = True
                             else:
-                                overdub_in_tail = True
-                                overdub_min_tail, overdub_tail_rem = _estimate_delay_tail_frames(
-                                    [snapshots[i].delay for i in delay_indices],
+                                overdub_silence_cycle, overdub_tail_rem = _estimate_effect_tail_frames(
+                                    tail_indices,
+                                    snapshots,
                                     session_rate,
                                     self.buffer,
                                 )
+                                if overdub_tail_rem <= 0:
+                                    close_overdub = True
+                                else:
+                                    overdub_in_tail = True
+                                    overdub_consec_silent = 0
                         if not close_overdub:
                             if overdub_tail_rem <= 0:
                                 close_overdub = True
                             else:
-                                delay_indices = self._audible_delay_indices(snapshots, master_gain)
-                                if not delay_indices:
+                                tail_indices = _audible_tail_indices(snapshots, master_gain)
+                                if not tail_indices:
                                     close_overdub = True
                                 else:
                                     tail_len = min(self.buffer, overdub_tail_rem)
                                     overdub_tail_rem -= tail_len
-                                    overdub_tail_emitted += tail_len
-                                    for idx in delay_indices:
+                                    for idx in tail_indices:
                                         chunks[idx] = [0.0] * tail_len
 
                     if not close_overdub:
@@ -3793,11 +4282,17 @@ class Window:
                             out_format=overdub_out_fmt,
                             clamp_float=True,
                         )
-                        if overdub_in_tail and overdub_tail_emitted > overdub_min_tail and pcm_bytes:
-                            if max(master_true_peaks[0], master_true_peaks[1]) < 1.2e-4:
-                                close_overdub = True
-                        if not close_overdub and pcm_bytes:
+                        if pcm_bytes:
                             out_stream.write(pcm_bytes)
+                            if overdub_in_tail:
+                                od_frame_bytes = 8 if overdub_out_fmt == "float32" else 4
+                                block_frames = len(pcm_bytes) // od_frame_bytes
+                                if max(master_true_peaks[0], master_true_peaks[1]) < 1.2e-4:
+                                    overdub_consec_silent += block_frames
+                                    if overdub_consec_silent >= overdub_silence_cycle:
+                                        close_overdub = True
+                                else:
+                                    overdub_consec_silent = 0
 
                     if close_overdub:
                         try:
@@ -3842,43 +4337,60 @@ class Window:
                     self._set_status(f"Recording {format_timecode(elapsed)}")
                     last_ui_update = now
 
-            raw_all = b"".join(recorded_frames)
-            if not raw_all:
+            if frames_recorded == 0:
+                if recorder is not None:
+                    recorder.abort()
+                    recorder = None
                 self._set_status("Recording cancelled")
             else:
-                out_bytes = pack_recorded_mono(raw_all, cap_fmt, rec_bd, rec_sfmt)
-                saved_files = []
+                self._set_status("Saving recording...")
                 out_targets = unique_recording_paths(BASE_DIR, base_name, armed_indices)
-                for idx, (filename, out_path) in zip(armed_indices, out_targets):
-                    with open_wav_write(
-                        out_path, 1, session_rate, bit_depth=rec_bd, sample_format=rec_sfmt
-                    ) as wf_out:
-                        wf_out.writeframes(out_bytes)
-                    self.channel_states[idx].set_filepath(out_path)
-                    well = self._ch_widgets[idx]["file_well"]
-                    self._ui_call(well.set_file_text, filename)
-                    self._ui_call(well.file_btn.setToolTip, out_path)
-                    self._ui_call(
-                        well.set_meta_text, format_audio_meta(session_rate, rec_bd, 1, rec_sfmt)
-                    )
-                    saved_files.append(filename)
-                    print(f"Saved recording ({rec_tag}) to {out_path}")
+                out_paths = [out_path for _filename, out_path in out_targets]
+                written = recorder.finish(out_paths)
+                recorder = None
+                if written == 0:
+                    self._set_status("Recording cancelled")
+                else:
+                    saved_files = []
+                    for idx, (filename, out_path) in zip(armed_indices, out_targets):
+                        self.channel_states[idx].set_filepath(out_path)
+                        well = self._ch_widgets[idx]["file_well"]
+                        self._ui_call(well.set_file_text, filename)
+                        self._ui_call(well.file_btn.setToolTip, out_path)
+                        self._ui_call(
+                            well.set_meta_text, format_audio_meta(session_rate, rec_bd, 1, rec_sfmt)
+                        )
+                        saved_files.append(filename)
+                        print(f"Saved recording ({rec_tag}) to {out_path}")
 
-                with self._rec_wave_lock:
-                    self._rec_wave_active = False
-                self._ui_call(self.timeline.update_live_recording, False)
-                self._update_session_duration()
-                for idx in armed_indices:
-                    path = self.channel_states[idx].get_filepath()
-                    if path:
-                        self._load_channel_waveform_async(idx, path)
-                self._set_status(f"Saved: {', '.join(saved_files)}")
+                    with self._rec_wave_lock:
+                        self._rec_wave_active = False
+                    self._ui_call(self.timeline.update_live_recording, False)
+                    self._update_session_duration()
+                    for idx in armed_indices:
+                        path = self.channel_states[idx].get_filepath()
+                        if path:
+                            self._load_channel_waveform_async(idx, path)
+                    self._set_status(f"Saved: {', '.join(saved_files)}")
 
         except Exception as exc:
+            if recorder is not None:
+                try:
+                    recovery_path = recorder.abort()
+                    if recovery_path:
+                        print(f"Preserved temporary recording for recovery: {recovery_path}")
+                except Exception:
+                    pass
+                recorder = None
             print(f"Recording error: {exc}")
             self._set_status("Recording error")
             self._ui_call(self._show_error, "Recording Error", f"An error occurred while recording:\n{exc}")
         finally:
+            if recorder is not None:
+                try:
+                    recorder.abort()
+                except Exception:
+                    pass
             with self._rec_wave_lock:
                 self._rec_wave_active = False
             self._ui_call(self.timeline.update_live_recording, False)
@@ -3907,8 +4419,10 @@ class Window:
                 except Exception:
                     pass
             with self._state_lock:
+                is_current = session_gen is None or session_gen == self._transport_gen
+                if is_current:
+                    self._ui_call(self._set_rec_lit, False)
                 self.recording = False
-            self._ui_call(self._set_rec_lit, False)
 
     # Backward-compatible alias
     rec = press_rec
@@ -4013,18 +4527,13 @@ class Window:
             name="MixerBounceThread",
             daemon=True,
         )
-        self._active_thread = t
+        with self._state_lock:
+            self._active_thread = t
         t.start()
 
     def _bounce_worker(
         self, out_path, bounce_bit_depth=None, bounce_dither=None, bounce_sample_format=None
     ):
-        wav_handles = [None] * 4
-        readers = [None] * 4
-        use_c = _dsp is not None and _dsp.AVAILABLE
-        use_np = (not use_c) and (_dsp is not None and _dsp.USE_NUMPY)
-        chunk_size = 65536 if (use_c or use_np) else 4096
-        tail_step = 4096
         sample_format = (
             bounce_sample_format
             if bounce_sample_format in ("pcm", "float")
@@ -4040,7 +4549,6 @@ class Window:
             )
             if bit_depth not in (16, 24, 32):
                 bit_depth = 16
-        sampwidth = bit_depth // 8
         use_dither = (
             sample_format == "pcm"
             and bool(
@@ -4050,174 +4558,56 @@ class Window:
             )
             and (bit_depth < 32)
         )
-        dither_rng = ctypes.c_uint64((time.time_ns() ^ 0xA0761D6478BD642F) & 0xFFFFFFFFFFFFFFFF or 1)
 
-        wrote_output = False
         try:
             limiter_on = self._get_master_limiter_enabled() and hasattr(self, "_master_limiter")
-            offline_limiter = self._master_limiter.clone_for_offline() if limiter_on else None
+            active_limiter = self._master_limiter if limiter_on else None
             if sample_format == "float":
-                dither_tag = "32-bit IEEE Float (Limited)" if limiter_on else "32-bit IEEE Float (Unclipped)"
+                dither_tag = (
+                    "32-bit IEEE Float (Limited)" if limiter_on else "32-bit IEEE Float (Unclipped)"
+                )
             else:
                 dither_tag = "TPDF Dither" if use_dither else "No Dither"
                 if limiter_on:
                     dither_tag += " · Limiter"
             print(f"Bouncing {bit_depth}-bit ({dither_tag}) audio to {out_path}...")
-            session_rate = None
-            snapshots = [ch.snapshot() for ch in self.channel_states]
-            offline_procs = [ch.clone_processors_for_offline() for ch in self.channel_states]
-            frozen_master_gain = self._get_master_volume()
 
-            out_real = os.path.realpath(out_path)
-            for idx, snap in enumerate(snapshots):
-                if snap.filepath:
-                    if os.path.realpath(snap.filepath) == out_real:
-                        raise ValueError("Cannot overwrite a WAV file that is currently loaded in a channel.")
-                    wf = open_wav_read(snap.filepath)
-                    wav_handles[idx] = wf
-                    fr = wf.getframerate()
-                    if fr > 0 and (session_rate is None or fr > session_rate):
-                        session_rate = fr
-
-            if session_rate is None:
-                session_rate = self.rate
-
-            for idx, wf in enumerate(wav_handles):
-                if wf is not None:
-                    readers[idx] = StreamingWavReader(wf, session_rate)
-
-            total_frames = 0
-            for idx, wf in enumerate(wav_handles):
-                if wf is None:
-                    continue
-                fr = max(1, wf.getframerate())
-                scaled = int(round(wf.getnframes() * (session_rate / float(fr))))
-                if scaled > total_frames:
-                    total_frames = scaled
-            delay_indices_init = self._audible_delay_indices(snapshots, frozen_master_gain)
-            if delay_indices_init:
-                est_delay_ms = max(
-                    offline_procs[i][3].get_params()[0] for i in delay_indices_init
+            def _progress_cb(frac, pct):
+                self._set_status(f"Bouncing... {pct}%")
+                self._ui_call(
+                    self._set_bounce_progress,
+                    frac,
+                    f"Bouncing... {pct}%",
+                    "#48d18a",
                 )
-                total_frames += int(est_delay_ms * session_rate / 1000.0)
-            total_frames = max(1, total_frames)
 
-            frames_written = 0
-            last_prog_time = 0.0
-            last_prog_pct = -1
-            tail_frames_remaining = 0
-            tail_frames_emitted = 0
-            min_tail_frames = 0
-            in_tail = False
-            tail_peaks = [0.0, 0.0]
-            frame_bytes = 2 * sampwidth
-            out_fmt_arg = "float32" if sample_format == "float" else "pcm"
-
-            cancelled = False
-            fx_pool = (
-                ThreadPoolExecutor(max_workers=4, thread_name_prefix="BounceFX")
-                if (use_c or use_np)
-                else None
+            result = render_offline_bounce(
+                self.channel_states,
+                out_path,
+                master_gain=self._get_master_volume(),
+                bit_depth=bit_depth,
+                sample_format=sample_format,
+                use_dither=use_dither,
+                master_limiter=active_limiter,
+                default_rate=self.rate,
+                stop_event=self._stop_event,
+                on_progress=_progress_cb,
             )
-            try:
-                with open_wav_write(
-                    out_path, 2, int(session_rate), bit_depth=bit_depth, sample_format=sample_format
-                ) as bounce_wf:
-                    wrote_output = True
 
-                    while True:
-                        if self._stop_event.is_set():
-                            cancelled = True
-                            break
-                        chunks = [[] for _ in range(4)]
-                        any_data = False
-
-                        for idx, rdr in enumerate(readers):
-                            if rdr is None:
-                                continue
-                            mono = rdr.read(chunk_size)
-                            if len(mono) == 0:
-                                continue
-                            any_data = True
-                            chunks[idx] = mono
-
-                        if not any_data:
-                            if not in_tail:
-                                if not delay_indices_init:
-                                    break
-                                in_tail = True
-                                min_tail_frames, tail_frames_remaining = _estimate_delay_tail_frames(
-                                    [offline_procs[i][3] for i in delay_indices_init],
-                                    session_rate,
-                                    tail_step,
-                                )
-                            if tail_frames_remaining <= 0:
-                                break
-                            tail_chunk_len = min(tail_step, tail_frames_remaining)
-                            tail_frames_remaining -= tail_chunk_len
-                            tail_frames_emitted += tail_chunk_len
-                            if use_c:
-                                zero_chunk = _dsp.alloc_f64(tail_chunk_len)
-                            elif use_np:
-                                zero_chunk = _dsp.alloc_np_f64(tail_chunk_len)
-                            else:
-                                zero_chunk = [0.0] * tail_chunk_len
-                            for idx in delay_indices_init:
-                                chunks[idx] = zero_chunk
-
-                        pcm_bytes = mix_stereo_chunk(
-                            chunks,
-                            snapshots,
-                            session_rate,
-                            offline_processors=offline_procs,
-                            master_gain=frozen_master_gain,
-                            out_master_peaks=tail_peaks if in_tail else None,
-                            fx_executor=fx_pool,
-                            out_bit_depth=bit_depth,
-                            dither_tpdf=use_dither,
-                            dither_rng=dither_rng,
-                            master_limiter=offline_limiter,
-                            out_format=out_fmt_arg,
-                            clamp_float=False,
-                        )
-                        if in_tail and tail_frames_emitted > min_tail_frames and pcm_bytes:
-                            if max(tail_peaks[0], tail_peaks[1]) < 1.2e-4:
-                                break
-                        if pcm_bytes:
-                            bounce_wf.writeframes(pcm_bytes)
-                            frames_written += len(pcm_bytes) // frame_bytes
-
-                            now = time.monotonic()
-                            frac = min(0.99, frames_written / float(total_frames))
-                            pct = int(frac * 100)
-                            if (pct - last_prog_pct >= 2 or now - last_prog_time >= 0.05) and pct != last_prog_pct:
-                                last_prog_pct = pct
-                                last_prog_time = now
-                                self._set_status(f"Bouncing... {pct}%")
-                                self._ui_call(
-                                    self._set_bounce_progress,
-                                    frac,
-                                    f"Bouncing... {pct}%",
-                                    "#48d18a",
-                                )
-            finally:
-                if fx_pool is not None:
-                    fx_pool.shutdown(wait=True)
-
-            if cancelled:
-                try:
-                    if os.path.exists(out_path):
-                        os.remove(out_path)
-                except OSError:
-                    pass
+            if result["cancelled"]:
                 print("Bounce cancelled")
                 self._ui_call(self._set_bounce_progress, 0.0, "Bounce cancelled", "#f5c542")
                 self._set_status("Bounce cancelled")
             else:
                 depth_label = "32f" if sample_format == "float" else f"{bit_depth}-bit"
-                meta_txt = f"{format_audio_meta(int(session_rate), bit_depth, 2, sample_format)} · {dither_tag}"
+                meta_txt = (
+                    f"{format_audio_meta(result['session_rate'], bit_depth, 2, sample_format)}"
+                    f" · {dither_tag}"
+                )
                 print(f"Bounce completed successfully ({meta_txt})")
-                self._ui_call(self._set_bounce_progress, 1.0, f"Bounce complete ({depth_label})", "#7ef2b8")
+                self._ui_call(
+                    self._set_bounce_progress, 1.0, f"Bounce complete ({depth_label})", "#7ef2b8"
+                )
                 self._set_status(f"Bounced ({depth_label}): {os.path.basename(out_path)}")
                 self._ui_call(
                     self._show_info,
@@ -4227,23 +4617,11 @@ class Window:
 
         except Exception as exc:
             print(f"Bounce error: {exc}")
-            if wrote_output:
-                try:
-                    if os.path.exists(out_path):
-                        os.remove(out_path)
-                except OSError:
-                    pass
             self._ui_call(self._set_bounce_progress, 0.0, "Bounce failed", "#fc8181")
             self._set_status("Bounce error")
             self._ui_call(self._show_error, "Bounce Error", f"Could not export mix:\n{exc}")
         finally:
             self._reset_meter_peaks()
-            for wf in wav_handles:
-                if wf is not None:
-                    try:
-                        wf.close()
-                    except Exception:
-                        pass
             with self._state_lock:
                 self.bouncing = False
 
@@ -4266,9 +4644,11 @@ class Window:
                 pass
         self._effect_windows.clear()
 
-        t = self._active_thread
+        with self._state_lock:
+            t = self._active_thread
+            was_recording = self.recording
         if t is not None and t.is_alive():
-            t.join(timeout=1.5)
+            t.join(timeout=15.0 if was_recording else 1.5)
 
     def on_close(self):
         self._shutdown_resources()

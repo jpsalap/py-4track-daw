@@ -1,8 +1,18 @@
 # Delay Effect (DSP Processor + PySide6 Parameter Dialog)
 import ctypes
+import math
 import threading
 
-from fx_dialog_base import EffectDialogBase
+try:
+    from fx_dialog_base import EffectDialogBase
+except Exception as _gui_import_exc:
+    _GUI_IMPORT_ERROR = _gui_import_exc
+
+    class EffectDialogBase:  # type: ignore[no-redef]
+        def __init__(self, *args, **kwargs):
+            raise ImportError(
+                "PySide6 is required for DelayWindow"
+            ) from _GUI_IMPORT_ERROR
 
 try:
     import dsp_accel as _dsp
@@ -21,9 +31,10 @@ class DelayProcessor:
     def __init__(self, delay_ms=DEFAULT_DELAY_MS, feedback=DEFAULT_FEEDBACK, mix=DEFAULT_MIX):
         self._lock = threading.Lock()
         self._proc_lock = threading.Lock()
-        self._delay_ms = float(delay_ms)
-        self._feedback = float(feedback)
-        self._mix = float(mix)
+        self._delay_ms = self.DEFAULT_DELAY_MS
+        self._feedback = self.DEFAULT_FEEDBACK
+        self._mix = self.DEFAULT_MIX
+        self.set_params(delay_ms=delay_ms, feedback=feedback, mix=mix)
         self._buffer = []
         self._buf_len = 0
         self._write_idx = 0
@@ -32,15 +43,28 @@ class DelayProcessor:
     def set_params(self, delay_ms=None, feedback=None, mix=None):
         with self._lock:
             if delay_ms is not None:
-                self._delay_ms = max(10.0, min(1000.0, float(delay_ms)))
+                v = float(delay_ms)
+                if math.isfinite(v):
+                    self._delay_ms = max(10.0, min(1000.0, v))
             if feedback is not None:
-                self._feedback = max(0.0, min(0.85, float(feedback)))
+                v = float(feedback)
+                if math.isfinite(v):
+                    self._feedback = max(0.0, min(0.85, v))
             if mix is not None:
-                self._mix = max(0.0, min(1.0, float(mix)))
+                v = float(mix)
+                if math.isfinite(v):
+                    self._mix = max(0.0, min(1.0, v))
 
     def get_params(self):
         with self._lock:
             return self._delay_ms, self._feedback, self._mix
+
+    def max_tail_ms(self):
+        """Delay cycle duration in milliseconds (0 if completely dry)."""
+        delay_ms, _feedback, mix = self.get_params()
+        if mix <= 0.0:
+            return 0.0
+        return delay_ms
 
     def reset_defaults(self):
         self.set_params(
@@ -65,10 +89,10 @@ class DelayProcessor:
         return DelayProcessor(delay_ms=delay_ms, feedback=feedback, mix=mix)
 
     def _ensure_buffer(self, sample_rate):
-        sr = int(sample_rate)
+        sr = max(1, int(sample_rate))
         if sr != self._sample_rate or self._buf_len == 0:
             self._sample_rate = sr
-            self._buf_len = int(sr * self.MAX_DELAY_SEC) + 2
+            self._buf_len = max(3, int(sr * self.MAX_DELAY_SEC) + 2)
             if _dsp is not None and _dsp.AVAILABLE:
                 self._buffer = _dsp.alloc_f64(self._buf_len)
             elif _dsp is not None and _dsp.USE_NUMPY:
@@ -87,7 +111,11 @@ class DelayProcessor:
         if n == 0:
             return samples
 
-        self._ensure_buffer(sample_rate)
+        sr_f = float(sample_rate)
+        if not math.isfinite(sr_f) or sr_f <= 0.0:
+            return [x if math.isfinite(x) else 0.0 for x in samples]
+
+        self._ensure_buffer(sr_f)
         delay_ms, feedback, mix = self.get_params()
 
         if _dsp is not None and _dsp.AVAILABLE:
@@ -100,7 +128,7 @@ class DelayProcessor:
                 _dsp.f64_ptr(in_arr),
                 _dsp.f64_ptr(out_arr),
                 n,
-                float(sample_rate),
+                sr_f,
                 delay_ms,
                 feedback,
                 mix,
@@ -114,13 +142,14 @@ class DelayProcessor:
         if _dsp is not None and _dsp.USE_NUMPY:
             np = _dsp.NP
             x = np.asarray(samples, dtype=np.float64)
+            x = np.where(np.isfinite(x), x, 0.0)
             buf = self._buffer
             buf_len = self._buf_len
             if not isinstance(buf, np.ndarray) or len(buf) != buf_len:
                 buf = np.zeros(buf_len, dtype=np.float64)
                 self._buffer = buf
 
-            delay_samples = int(delay_ms * sample_rate * 0.001)
+            delay_samples = int(delay_ms * sr_f * 0.001)
             if delay_samples < 1:
                 delay_samples = 1
             elif delay_samples >= buf_len:
@@ -128,7 +157,7 @@ class DelayProcessor:
 
             dry = 1.0 - mix
             out = np.empty(n, dtype=np.float64)
-            write_idx = self._write_idx
+            write_idx = self._write_idx % buf_len
             pos = 0
 
             while pos < n:
@@ -145,9 +174,11 @@ class DelayProcessor:
                 else:
                     first = buf_len - read_idx
                     delayed = np.concatenate((buf[read_idx:], buf[: k - first]))
+                delayed = np.where(np.isfinite(delayed), delayed, 0.0)
 
                 x_blk = x[pos : pos + k]
                 fb_val = np.clip(x_blk + delayed * feedback, -1.5, 1.5)
+                fb_val = np.where(np.abs(fb_val) < 1e-30, 0.0, fb_val)
 
                 if write_idx + k <= buf_len:
                     buf[write_idx : write_idx + k] = fb_val
@@ -168,8 +199,8 @@ class DelayProcessor:
 
         buf = self._buffer
         buf_len = self._buf_len
-        write_idx = self._write_idx
-        delay_samples = int(delay_ms * sample_rate * 0.001)
+        write_idx = self._write_idx % buf_len
+        delay_samples = int(delay_ms * sr_f * 0.001)
         if delay_samples < 1:
             delay_samples = 1
         elif delay_samples >= buf_len:
@@ -177,19 +208,26 @@ class DelayProcessor:
 
         dry = 1.0 - mix
         out = [0.0] * n
+        isfinite = math.isfinite
 
         for i in range(n):
             x = samples[i]
+            if not isfinite(x):
+                x = 0.0
             read_idx = write_idx - delay_samples
             if read_idx < 0:
                 read_idx += buf_len
 
             delayed = buf[read_idx]
+            if not isfinite(delayed):
+                delayed = 0.0
             fb_val = x + delayed * feedback
             if fb_val > 1.5:
                 fb_val = 1.5
             elif fb_val < -1.5:
                 fb_val = -1.5
+            elif -1e-30 < fb_val < 1e-30:
+                fb_val = 0.0
             buf[write_idx] = fb_val
 
             out[i] = x * dry + delayed * mix

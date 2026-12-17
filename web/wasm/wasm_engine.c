@@ -85,7 +85,11 @@ static double g_scratch_b[ENGINE_MAX_BLOCK];
 static double g_master_left[ENGINE_MAX_BLOCK];
 static double g_master_right[ENGINE_MAX_BLOCK];
 static float  g_output_f32[ENGINE_MAX_BLOCK * 2];
-static uint8_t g_pack_buf[ENGINE_MAX_BLOCK * 8];
+static union {
+    uint8_t bytes[ENGINE_MAX_BLOCK * 8];
+    float   f32[ENGINE_MAX_BLOCK * 2];
+    double  align_guard;
+} g_pack_buf;
 
 /*
  * Contiguous meter readout array:
@@ -106,6 +110,7 @@ static double g_last_pack_gain = 1.0;
 static uint64_t g_dither_rng = 0xA0761D6478BD642FULL;
 
 static double clamp_d(double v, double lo, double hi) {
+    if (!isfinite(v)) return lo;
     if (v < lo) return lo;
     if (v > hi) return hi;
     return v;
@@ -283,7 +288,7 @@ WASM_EXPORT double *engine_get_meters(void) {
 }
 
 WASM_EXPORT uint8_t *engine_get_pack_buf(void) {
-    return g_pack_buf;
+    return g_pack_buf.bytes;
 }
 
 WASM_EXPORT int engine_get_max_block(void) {
@@ -448,7 +453,7 @@ WASM_EXPORT size_t engine_bounce_pack(
         dsp_master_pack_f32(
             g_master_left, g_master_right, nframes,
             g_last_pack_gain, 0 /* unclipped 32f WAV */,
-            (float *)g_pack_buf, 0,
+            g_pack_buf.f32, 0,
             NULL, NULL, NULL, NULL
         );
         return nframes * 8;
@@ -460,7 +465,7 @@ WASM_EXPORT size_t engine_bounce_pack(
     dsp_master_pack_pcm(
         g_master_left, g_master_right, nframes,
         g_last_pack_gain, bit_depth, dither_tpdf ? 1 : 0,
-        &g_dither_rng, g_pack_buf, 0,
+        &g_dither_rng, g_pack_buf.bytes, 0,
         NULL, NULL, NULL, NULL
     );
     return nframes * 2 * (size_t)(bit_depth / 8);
@@ -472,6 +477,8 @@ WASM_EXPORT int engine_block_is_silent(size_t nframes, double threshold) {
     for (size_t i = 0; i < nframes; ++i) {
         double lv = g_master_left[i] * g_last_pack_gain;
         double rv = g_master_right[i] * g_last_pack_gain;
+        if (!isfinite(lv)) lv = 0.0;
+        if (!isfinite(rv)) rv = 0.0;
         if (lv < 0.0) lv = -lv;
         if (rv < 0.0) rv = -rv;
         if (lv >= threshold || rv >= threshold) {

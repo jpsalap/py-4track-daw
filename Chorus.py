@@ -3,7 +3,16 @@ import ctypes
 import math
 import threading
 
-from fx_dialog_base import EffectDialogBase
+try:
+    from fx_dialog_base import EffectDialogBase
+except Exception as _gui_import_exc:
+    _GUI_IMPORT_ERROR = _gui_import_exc
+
+    class EffectDialogBase:  # type: ignore[no-redef]
+        def __init__(self, *args, **kwargs):
+            raise ImportError(
+                "PySide6 is required for ChorusWindow"
+            ) from _GUI_IMPORT_ERROR
 
 try:
     import dsp_accel as _dsp
@@ -29,10 +38,16 @@ class ChorusProcessor:
     ):
         self._lock = threading.Lock()
         self._proc_lock = threading.Lock()
-        self._rate = float(rate)
-        self._depth_ms = float(depth_ms)
-        self._base_delay_ms = float(base_delay_ms)
-        self._mix = float(mix)
+        self._rate = self.DEFAULT_RATE
+        self._depth_ms = self.DEFAULT_DEPTH_MS
+        self._base_delay_ms = self.DEFAULT_BASE_DELAY_MS
+        self._mix = self.DEFAULT_MIX
+        self.set_params(
+            rate=rate,
+            depth_ms=depth_ms,
+            base_delay_ms=base_delay_ms,
+            mix=mix,
+        )
         self._phase = 0.0
         self._buffer = []
         self._buf_len = 0
@@ -42,17 +57,32 @@ class ChorusProcessor:
     def set_params(self, rate=None, depth_ms=None, base_delay_ms=None, mix=None):
         with self._lock:
             if rate is not None:
-                self._rate = max(0.1, min(5.0, float(rate)))
+                v = float(rate)
+                if math.isfinite(v):
+                    self._rate = max(0.1, min(5.0, v))
             if depth_ms is not None:
-                self._depth_ms = max(0.5, min(15.0, float(depth_ms)))
+                v = float(depth_ms)
+                if math.isfinite(v):
+                    self._depth_ms = max(0.5, min(15.0, v))
             if base_delay_ms is not None:
-                self._base_delay_ms = max(5.0, min(35.0, float(base_delay_ms)))
+                v = float(base_delay_ms)
+                if math.isfinite(v):
+                    self._base_delay_ms = max(5.0, min(35.0, v))
             if mix is not None:
-                self._mix = max(0.0, min(1.0, float(mix)))
+                v = float(mix)
+                if math.isfinite(v):
+                    self._mix = max(0.0, min(1.0, v))
 
     def get_params(self):
         with self._lock:
             return self._rate, self._depth_ms, self._base_delay_ms, self._mix
+
+    def max_tail_ms(self):
+        """Maximum buffered delay tail in milliseconds."""
+        _rate, depth_ms, base_delay_ms, mix = self.get_params()
+        if mix <= 0.0:
+            return 0.0
+        return base_delay_ms + depth_ms
 
     def reset_defaults(self):
         self.set_params(
@@ -81,10 +111,10 @@ class ChorusProcessor:
         )
 
     def _ensure_buffer(self, sample_rate):
-        sr = int(sample_rate)
+        sr = max(1, int(sample_rate))
         if sr != self._sample_rate or self._buf_len == 0:
             self._sample_rate = sr
-            self._buf_len = int(sr * self.MAX_DELAY_SEC) + 4
+            self._buf_len = max(4, int(sr * self.MAX_DELAY_SEC) + 4)
             if _dsp is not None and _dsp.AVAILABLE:
                 self._buffer = _dsp.alloc_f64(self._buf_len)
             elif _dsp is not None and _dsp.USE_NUMPY:
@@ -103,7 +133,11 @@ class ChorusProcessor:
         if n == 0:
             return samples
 
-        self._ensure_buffer(sample_rate)
+        sr_f = float(sample_rate)
+        if not math.isfinite(sr_f) or sr_f <= 0.0:
+            return [x if math.isfinite(x) else 0.0 for x in samples]
+
+        self._ensure_buffer(sr_f)
         rate, depth_ms, base_delay_ms, mix = self.get_params()
 
         if _dsp is not None and _dsp.AVAILABLE:
@@ -117,7 +151,7 @@ class ChorusProcessor:
                 _dsp.f64_ptr(in_arr),
                 _dsp.f64_ptr(out_arr),
                 n,
-                float(sample_rate),
+                sr_f,
                 rate,
                 depth_ms,
                 base_delay_ms,
@@ -134,6 +168,7 @@ class ChorusProcessor:
         if _dsp is not None and _dsp.USE_NUMPY:
             np = _dsp.NP
             x = np.asarray(samples, dtype=np.float64)
+            x = np.where(np.isfinite(x), x, 0.0)
             buf_len = self._buf_len
             hist = self._buffer
             if not isinstance(hist, np.ndarray) or len(hist) != buf_len:
@@ -141,10 +176,10 @@ class ChorusProcessor:
 
             ext = np.concatenate((hist, x))
             two_pi = 2.0 * math.pi
-            phase_inc = two_pi * rate / float(sample_rate)
+            phase_inc = two_pi * rate / sr_f
             phases = self._phase + phase_inc * np.arange(n, dtype=np.float64)
 
-            ms_to_samples = sample_rate * 0.001
+            ms_to_samples = sr_f * 0.001
             base_samples = base_delay_ms * ms_to_samples
             depth_samples = depth_ms * ms_to_samples
             max_d = float(buf_len - 2)
@@ -162,21 +197,24 @@ class ChorusProcessor:
 
         buf = self._buffer
         buf_len = self._buf_len
-        write_idx = self._write_idx
-        phase = self._phase
+        write_idx = self._write_idx % buf_len
         two_pi = 2.0 * math.pi
-        phase_inc = two_pi * rate / float(sample_rate)
+        phase = self._phase % two_pi if math.isfinite(self._phase) else 0.0
+        phase_inc = two_pi * rate / sr_f
 
-        ms_to_samples = sample_rate * 0.001
+        ms_to_samples = sr_f * 0.001
         base_samples = base_delay_ms * ms_to_samples
         depth_samples = depth_ms * ms_to_samples
         max_d = float(buf_len - 2)
         dry = 1.0 - mix
         sin = math.sin
+        isfinite = math.isfinite
         out = [0.0] * n
 
         for i in range(n):
             x = samples[i]
+            if not isfinite(x):
+                x = 0.0
             buf[write_idx] = x
 
             d = base_samples + depth_samples * sin(phase)
@@ -202,9 +240,7 @@ class ChorusProcessor:
             wet = buf[idx0] * (1.0 - frac) + buf[idx1] * frac
             out[i] = x * dry + wet * mix
 
-            phase += phase_inc
-            if phase >= two_pi:
-                phase -= two_pi
+            phase = (phase + phase_inc) % two_pi
 
             write_idx += 1
             if write_idx >= buf_len:

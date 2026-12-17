@@ -83,7 +83,7 @@ export function parseWavBuffer(arrayBuffer) {
         throw new Error(`Unsupported WAV format tag: ${audioFmt}`);
       }
 
-      if (channels <= 0 || sampleRate <= 0) {
+      if (channels <= 0 || channels > 64 || sampleRate < 8000 || sampleRate > 384000) {
         throw new Error(`Invalid WAV parameters (channels=${channels}, rate=${sampleRate})`);
       }
       fmtParsed = true;
@@ -95,7 +95,7 @@ export function parseWavBuffer(arrayBuffer) {
     }
 
     const next = chunkStart + chunkSize + (chunkSize & 1);
-    if (next <= chunkStart || next > bytes.byteLength) break;
+    if (next < chunkStart || next > bytes.byteLength) break;
     offset = next;
   }
 
@@ -106,6 +106,9 @@ export function parseWavBuffer(arrayBuffer) {
   const sampWidth = bitDepth / 8;
   const frameBytes = channels * sampWidth;
   const nFrames = Math.floor(dataSize / frameBytes);
+  if (nFrames <= 0) {
+    throw new Error('WAV file contains zero audio frames');
+  }
   const mono = new Float32Array(nFrames);
   const invCh = 1.0 / channels;
 

@@ -54,7 +54,7 @@ class WavReader:
             if chunk_id == b"fmt ":
                 if chunk_size < 16:
                     raise wave.Error("invalid fmt chunk size")
-                fmt_bytes = fp.read(chunk_size)
+                fmt_bytes = fp.read(min(chunk_size, 64))
                 if len(fmt_bytes) < 16:
                     raise wave.Error("truncated fmt chunk")
                 audio_fmt, nch, fr, _byte_rate, _block_align, bits = struct.unpack_from(
@@ -97,7 +97,7 @@ class WavReader:
                     break
 
             next_pos = chunk_start + chunk_size + (chunk_size & 1)
-            if next_pos <= chunk_start or next_pos > file_size:
+            if next_pos < chunk_start or next_pos > file_size:
                 break
             fp.seek(next_pos)
 
@@ -132,6 +132,8 @@ class WavReader:
         return self._pos
 
     def setpos(self, pos):
+        if self._fp is None:
+            raise wave.Error("cannot seek on closed WAV file")
         pos_i = int(pos)
         if pos_i < 0 or pos_i > self._nframes:
             raise wave.Error("position not in range")
@@ -139,6 +141,8 @@ class WavReader:
         self._fp.seek(self._data_offset + self._pos * self._frame_bytes)
 
     def readframes(self, nframes):
+        if self._fp is None:
+            raise wave.Error("cannot read from closed WAV file")
         if nframes <= 0 or self._pos >= self._nframes:
             return b""
         remaining = self._nframes - self._pos
@@ -170,6 +174,10 @@ class _Float32WavWriter:
     def __init__(self, filepath, channels, sample_rate):
         self._channels = int(channels)
         self._sample_rate = int(sample_rate)
+        if self._channels <= 0 or self._sample_rate <= 0:
+            raise ValueError(
+                f"Invalid WAV write parameters (channels={self._channels}, sample_rate={self._sample_rate})"
+            )
         self._sampwidth = 4
         self._frame_bytes = self._channels * self._sampwidth
         self._bytes_written = 0
@@ -187,6 +195,8 @@ class _Float32WavWriter:
         # 4 ("WAVE") + 26 (fmt chunk) + 12 (fact chunk) + 8 (data header) + data_size (+ pad)
         pad = data_size & 1
         riff_size = 4 + 26 + 12 + 8 + data_size + pad
+        if riff_size > 0xFFFFFFFF or data_size > 0xFFFFFFFF or nframes > 0xFFFFFFFF:
+            raise wave.Error("WAV file exceeds 4 GB RIFF size limit")
         header = struct.pack(
             "<4sI4s4sIHHIIHHH4sII4sI",
             b"RIFF",
@@ -213,8 +223,15 @@ class _Float32WavWriter:
     def writeframes(self, raw_bytes):
         if not raw_bytes:
             return
+        if self._fp is None:
+            raise wave.Error("cannot write to closed WAV file")
+        if len(raw_bytes) % self._frame_bytes != 0:
+            raise ValueError("raw_bytes length must be a multiple of frame size")
+        new_size = self._bytes_written + len(raw_bytes)
+        if 4 + 26 + 12 + 8 + new_size + (new_size & 1) > 0xFFFFFFFF:
+            raise wave.Error("WAV file exceeds 4 GB RIFF size limit")
         self._fp.write(raw_bytes)
-        self._bytes_written += len(raw_bytes)
+        self._bytes_written = new_size
 
     def close(self):
         if self._fp is not None:
@@ -244,9 +261,15 @@ def open_wav_read(filepath):
 def open_wav_write(filepath, channels, sample_rate, bit_depth=16, sample_format="pcm"):
     """Open a WAV file for writing (integer PCM 16/24/32-bit or IEEE Float 32-bit)."""
     if sample_format == "float":
+        if int(bit_depth) != 32:
+            raise ValueError(f"Unsupported IEEE Float WAV write bit depth: {bit_depth}-bit")
         return _Float32WavWriter(filepath, channels, sample_rate)
     wf = wave.open(filepath, "wb")
-    wf.setnchannels(int(channels))
-    wf.setsampwidth(int(bit_depth) // 8)
-    wf.setframerate(int(sample_rate))
+    try:
+        wf.setnchannels(int(channels))
+        wf.setsampwidth(int(bit_depth) // 8)
+        wf.setframerate(int(sample_rate))
+    except Exception:
+        wf.close()
+        raise
     return wf

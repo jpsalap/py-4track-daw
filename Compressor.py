@@ -3,7 +3,16 @@ import ctypes
 import math
 import threading
 
-from fx_dialog_base import EffectDialogBase
+try:
+    from fx_dialog_base import EffectDialogBase
+except Exception as _gui_import_exc:
+    _GUI_IMPORT_ERROR = _gui_import_exc
+
+    class EffectDialogBase:  # type: ignore[no-redef]
+        def __init__(self, *args, **kwargs):
+            raise ImportError(
+                "PySide6 is required for CompressorWindow"
+            ) from _GUI_IMPORT_ERROR
 
 try:
     import dsp_accel as _dsp
@@ -30,11 +39,18 @@ class CompressorProcessor:
     ):
         self._lock = threading.Lock()
         self._proc_lock = threading.Lock()
-        self._threshold_db = float(threshold_db)
-        self._ratio = float(ratio)
-        self._attack_ms = float(attack_ms)
-        self._release_ms = float(release_ms)
-        self._makeup_db = float(makeup_db)
+        self._threshold_db = self.DEFAULT_THRESHOLD_DB
+        self._ratio = self.DEFAULT_RATIO
+        self._attack_ms = self.DEFAULT_ATTACK_MS
+        self._release_ms = self.DEFAULT_RELEASE_MS
+        self._makeup_db = self.DEFAULT_MAKEUP_DB
+        self.set_params(
+            threshold_db=threshold_db,
+            ratio=ratio,
+            attack_ms=attack_ms,
+            release_ms=release_ms,
+            makeup_db=makeup_db,
+        )
         self._env = 0.0
 
     def set_params(
@@ -47,15 +63,25 @@ class CompressorProcessor:
     ):
         with self._lock:
             if threshold_db is not None:
-                self._threshold_db = max(-40.0, min(0.0, float(threshold_db)))
+                v = float(threshold_db)
+                if math.isfinite(v):
+                    self._threshold_db = max(-40.0, min(0.0, v))
             if ratio is not None:
-                self._ratio = max(1.0, min(20.0, float(ratio)))
+                v = float(ratio)
+                if math.isfinite(v):
+                    self._ratio = max(1.0, min(20.0, v))
             if attack_ms is not None:
-                self._attack_ms = max(1.0, min(100.0, float(attack_ms)))
+                v = float(attack_ms)
+                if math.isfinite(v):
+                    self._attack_ms = max(1.0, min(100.0, v))
             if release_ms is not None:
-                self._release_ms = max(10.0, min(500.0, float(release_ms)))
+                v = float(release_ms)
+                if math.isfinite(v):
+                    self._release_ms = max(10.0, min(500.0, v))
             if makeup_db is not None:
-                self._makeup_db = max(0.0, min(24.0, float(makeup_db)))
+                v = float(makeup_db)
+                if math.isfinite(v):
+                    self._makeup_db = max(0.0, min(24.0, v))
 
     def get_params(self):
         with self._lock:
@@ -117,22 +143,24 @@ class CompressorProcessor:
             self._env = env_c.value
             return out_arr
 
-        sr = float(sample_rate)
+        sr_raw = float(sample_rate)
+        sr = sr_raw if (math.isfinite(sr_raw) and sr_raw > 1.0) else 1.0
         attack_c = math.exp(-1.0 / max(1.0, attack_ms * 0.001 * sr))
         release_c = math.exp(-1.0 / max(1.0, release_ms * 0.001 * sr))
         one_minus_att = 1.0 - attack_c
         one_minus_rel = 1.0 - release_c
 
-        thresh_lin = 10.0 ** (threshold_db / 20.0)
-        inv_thresh = 1.0 / max(thresh_lin, 1e-9)
-        slope = (1.0 / ratio) - 1.0
+        thresh_lin = max(1e-9, 10.0 ** (threshold_db / 20.0))
+        inv_thresh = 1.0 / thresh_lin
+        slope = (1.0 / max(1.0, ratio)) - 1.0
         makeup_lin = 10.0 ** (makeup_db / 20.0)
 
-        env = self._env
+        env = self._env if (math.isfinite(self._env) and self._env >= 0.0) else 0.0
 
         if _dsp is not None and _dsp.USE_NUMPY:
             np = _dsp.NP
             x = np.asarray(samples, dtype=np.float64)
+            x = np.where(np.isfinite(x), x, 0.0)
             ax_list = np.abs(x).tolist()
             env_list = [0.0] * n
             for i in range(n):
@@ -141,6 +169,8 @@ class CompressorProcessor:
                     env = attack_c * env + one_minus_att * ax
                 else:
                     env = release_c * env + one_minus_rel * ax
+                if env < 1e-30:
+                    env = 0.0
                 env_list[i] = env
             self._env = env
 
@@ -154,14 +184,19 @@ class CompressorProcessor:
             return x * makeup_lin
 
         out = [0.0] * n
+        isfinite = math.isfinite
 
         for i in range(n):
             x = samples[i]
+            if not isfinite(x):
+                x = 0.0
             ax = x if x >= 0.0 else -x
             if ax > env:
                 env = attack_c * env + one_minus_att * ax
             else:
                 env = release_c * env + one_minus_rel * ax
+            if env < 1e-30:
+                env = 0.0
 
             if env > thresh_lin and slope < 0.0:
                 gain = ((env * inv_thresh) ** slope) * makeup_lin

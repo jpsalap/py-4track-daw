@@ -3,7 +3,16 @@ import ctypes
 import math
 import threading
 
-from fx_dialog_base import EffectDialogBase
+try:
+    from fx_dialog_base import EffectDialogBase
+except Exception as _gui_import_exc:
+    _GUI_IMPORT_ERROR = _gui_import_exc
+
+    class EffectDialogBase:  # type: ignore[no-redef]
+        def __init__(self, *args, **kwargs):
+            raise ImportError(
+                "PySide6 is required for TremoloWindow"
+            ) from _GUI_IMPORT_ERROR
 
 try:
     import dsp_accel as _dsp
@@ -20,16 +29,21 @@ class TremoloProcessor:
     def __init__(self, rate=DEFAULT_RATE, depth=DEFAULT_DEPTH):
         self._lock = threading.Lock()
         self._proc_lock = threading.Lock()
-        self._rate = float(rate)
-        self._depth = float(depth)
+        self._rate = self.DEFAULT_RATE
+        self._depth = self.DEFAULT_DEPTH
+        self.set_params(rate=rate, depth=depth)
         self._phase = 0.0
 
     def set_params(self, rate=None, depth=None):
         with self._lock:
             if rate is not None:
-                self._rate = max(0.1, min(20.0, float(rate)))
+                v = float(rate)
+                if math.isfinite(v):
+                    self._rate = max(0.1, min(20.0, v))
             if depth is not None:
-                self._depth = max(0.0, min(1.0, float(depth)))
+                v = float(depth)
+                if math.isfinite(v):
+                    self._depth = max(0.0, min(1.0, v))
 
     def get_params(self):
         with self._lock:
@@ -57,6 +71,10 @@ class TremoloProcessor:
         if n == 0:
             return samples
 
+        sr_f = float(sample_rate)
+        if not math.isfinite(sr_f) or sr_f <= 0.0:
+            return [x if math.isfinite(x) else 0.0 for x in samples]
+
         if _dsp is not None and _dsp.AVAILABLE:
             in_arr = _dsp.as_f64_array(samples)
             out_arr = _dsp.alloc_f64(n)
@@ -65,7 +83,7 @@ class TremoloProcessor:
                 _dsp.f64_ptr(in_arr),
                 _dsp.f64_ptr(out_arr),
                 n,
-                float(sample_rate),
+                sr_f,
                 rate,
                 depth,
                 ctypes.byref(phase_c),
@@ -74,12 +92,13 @@ class TremoloProcessor:
             return out_arr
 
         two_pi = 2.0 * math.pi
-        phase_inc = two_pi * rate / float(sample_rate)
-        phase = self._phase
+        phase_inc = two_pi * rate / sr_f
+        phase = self._phase % two_pi if math.isfinite(self._phase) else 0.0
 
         if _dsp is not None and _dsp.USE_NUMPY:
             np = _dsp.NP
             x = np.asarray(samples, dtype=np.float64)
+            x = np.where(np.isfinite(x), x, 0.0)
             self._phase = float((phase + phase_inc * n) % two_pi)
             if depth <= 0.0:
                 return x.copy()
@@ -87,9 +106,10 @@ class TremoloProcessor:
             gain = (1.0 - depth) + (0.5 * depth) * (1.0 + np.sin(phases))
             return x * gain
 
+        isfinite = math.isfinite
         if depth <= 0.0:
             self._phase = (phase + phase_inc * n) % two_pi
-            return list(samples)
+            return [x if isfinite(x) else 0.0 for x in samples]
 
         base = 1.0 - depth
         half_depth = 0.5 * depth
@@ -97,11 +117,12 @@ class TremoloProcessor:
         out = [0.0] * n
 
         for i in range(n):
+            x = samples[i]
+            if not isfinite(x):
+                x = 0.0
             gain = base + half_depth * (1.0 + sin(phase))
-            out[i] = samples[i] * gain
-            phase += phase_inc
-            if phase >= two_pi:
-                phase -= two_pi
+            out[i] = x * gain
+            phase = (phase + phase_inc) % two_pi
 
         self._phase = phase
         return out

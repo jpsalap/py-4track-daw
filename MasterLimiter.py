@@ -3,6 +3,7 @@ Stereo-linked zero-latency Master Bus Safety Limiter for Mini-DAW.
 Operates in IEEE-754 float64 with optional native C acceleration and
 bit-exact pure-Python fallback.
 """
+import array
 import ctypes
 import math
 import threading
@@ -22,16 +23,21 @@ class MasterLimiterProcessor:
     def __init__(self, ceiling_db=DEFAULT_CEILING_DB, release_ms=DEFAULT_RELEASE_MS):
         self._lock = threading.Lock()
         self._proc_lock = threading.Lock()
-        self._ceiling_db = float(ceiling_db)
-        self._release_ms = float(release_ms)
+        self._ceiling_db = self.DEFAULT_CEILING_DB
+        self._release_ms = self.DEFAULT_RELEASE_MS
+        self.set_params(ceiling_db=ceiling_db, release_ms=release_ms)
         self._env = 0.0
 
     def set_params(self, ceiling_db=None, release_ms=None):
         with self._lock:
             if ceiling_db is not None:
-                self._ceiling_db = max(-6.0, min(0.0, float(ceiling_db)))
+                v = float(ceiling_db)
+                if math.isfinite(v):
+                    self._ceiling_db = max(-6.0, min(0.0, v))
             if release_ms is not None:
-                self._release_ms = max(10.0, min(500.0, float(release_ms)))
+                v = float(release_ms)
+                if math.isfinite(v):
+                    self._release_ms = max(10.0, min(500.0, v))
 
     def get_params(self):
         with self._lock:
@@ -47,9 +53,16 @@ class MasterLimiterProcessor:
 
     def process_stereo_inplace(self, left, right, n, sample_rate, pre_gain=1.0):
         """Scale by pre_gain and limit stereo float64 buffers in place."""
+        n = int(n)
         if n <= 0:
             return
+        if n > len(left) or n > len(right):
+            raise ValueError(
+                f"Buffer length too small for n={n} (left={len(left)}, right={len(right)})"
+            )
         gain = float(pre_gain)
+        if not math.isfinite(gain):
+            gain = 1.0
         with self._proc_lock:
             ceiling_db, release_ms = self.get_params()
             if _dsp is not None and _dsp.AVAILABLE and getattr(_dsp, "HAS_LIMITER", False):
@@ -73,12 +86,13 @@ class MasterLimiterProcessor:
                     right[:n] = r_arr[:n]
                 return
 
-            sr = max(1.0, float(sample_rate))
+            sr_raw = float(sample_rate)
+            sr = sr_raw if (math.isfinite(sr_raw) and sr_raw > 1.0) else 1.0
             rel_samples = max(1.0, release_ms * 0.001 * sr)
             release_c = math.exp(-1.0 / rel_samples)
             one_minus_rel = 1.0 - release_c
-            ceiling_lin = 10.0 ** (ceiling_db / 20.0)
-            env = self._env
+            ceiling_lin = max(1e-12, 10.0 ** (ceiling_db / 20.0))
+            env = self._env if (math.isfinite(self._env) and self._env >= 0.0) else 0.0
 
             if _dsp is not None and _dsp.USE_NUMPY:
                 np = _dsp.NP
@@ -94,6 +108,8 @@ class MasterLimiterProcessor:
                         env = pk
                     else:
                         env = release_c * env + one_minus_rel * pk
+                    if env < 1e-30:
+                        env = 0.0
                     env_list[i] = env
                 self._env = env
 
@@ -106,10 +122,14 @@ class MasterLimiterProcessor:
                     rv = rv * g
                 if isinstance(left, np.ndarray):
                     left[:n] = lv
+                elif isinstance(left, array.array):
+                    left[:n] = array.array(left.typecode, lv)
                 else:
                     left[:n] = lv.tolist()
                 if isinstance(right, np.ndarray):
                     right[:n] = rv
+                elif isinstance(right, array.array):
+                    right[:n] = array.array(right.typecode, rv)
                 else:
                     right[:n] = rv.tolist()
                 return
@@ -128,6 +148,8 @@ class MasterLimiterProcessor:
                     env = pk
                 else:
                     env = release_c * env + one_minus_rel * pk
+                if env < 1e-30:
+                    env = 0.0
 
                 if env > ceiling_lin and env > 1e-12:
                     g = ceiling_lin / env

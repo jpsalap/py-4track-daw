@@ -21,7 +21,7 @@ export class MiniDawAudioClient {
     this.ctx = null;
     this.workletNode = null;
     this.wasmBytes = null;
-    this.wasmFetched = false;
+    this.wasmFetchPromise = null;
     this.backend = 'JS';
     this.readyPromise = null;
     this.sampleRate = 48000;
@@ -29,28 +29,32 @@ export class MiniDawAudioClient {
     // Raw mono Float32Array tracks at this.sampleRate for playback & bounce
     this.tracks = [null, null, null, null];
     this.trackMeta = [null, null, null, null];
-    this.pendingLoads = [null, null, null, null];
+    this.loadGens = [0, 0, 0, 0];
   }
 
-  async _fetchWasmBytes() {
-    if (this.wasmFetched) return this.wasmBytes;
-    this.wasmFetched = true;
-    try {
-      const resp = await fetch('./wasm/minidaw_dsp.wasm', { cache: 'no-cache' });
-      if (resp.ok) {
-        const buf = await resp.arrayBuffer();
-        // Verify WASM magic header (\0asm)
-        const magic = new Uint8Array(buf, 0, 4);
-        if (magic[0] === 0x00 && magic[1] === 0x61 && magic[2] === 0x73 && magic[3] === 0x6d) {
-          this.wasmBytes = buf;
-          return this.wasmBytes;
+  _fetchWasmBytes() {
+    if (this.wasmFetchPromise) return this.wasmFetchPromise;
+    this.wasmFetchPromise = (async () => {
+      try {
+        const resp = await fetch('./wasm/minidaw_dsp.wasm', { cache: 'no-cache' });
+        if (resp.ok) {
+          const buf = await resp.arrayBuffer();
+          // Verify WASM magic header (\0asm)
+          if (buf.byteLength >= 4) {
+            const magic = new Uint8Array(buf, 0, 4);
+            if (magic[0] === 0x00 && magic[1] === 0x61 && magic[2] === 0x73 && magic[3] === 0x6d) {
+              this.wasmBytes = buf;
+              return this.wasmBytes;
+            }
+          }
         }
+      } catch {
+        // Expected if running locally without compiling wasm yet -> graceful JS fallback
       }
-    } catch {
-      // Expected if running locally without compiling wasm yet -> graceful JS fallback
-    }
-    this.wasmBytes = null;
-    return null;
+      this.wasmBytes = null;
+      return null;
+    })();
+    return this.wasmFetchPromise;
   }
 
   /**
@@ -74,6 +78,11 @@ export class MiniDawAudioClient {
     this.readyPromise = (async () => {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       this.ctx = new AudioCtx({ latencyHint: 'interactive' });
+      if (!this.ctx.audioWorklet) {
+        throw new Error(
+          'AudioWorklet is unavailable (serve this app over HTTPS or localhost, not file://).'
+        );
+      }
       this.sampleRate = this.ctx.sampleRate;
 
       const wasmBytes = await this._fetchWasmBytes();
@@ -131,7 +140,15 @@ export class MiniDawAudioClient {
       if (this.ctx.state === 'suspended') {
         await this.ctx.resume();
       }
-    })();
+    })().catch((err) => {
+      if (this.ctx && this.ctx.close) {
+        this.ctx.close().catch(() => {});
+      }
+      this.ctx = null;
+      this.workletNode = null;
+      this.readyPromise = null;
+      throw err;
+    });
 
     await this.readyPromise;
   }
@@ -149,7 +166,13 @@ export class MiniDawAudioClient {
   /**
    * Load raw mono Float32Array directly (used for synthesized demo stems).
    */
-  loadMonoSamples(ch, { name, mono, sampleRate, bitDepth = 16, channels = 2, sampleFormat = 'pcm' }) {
+  loadMonoSamples(ch, { name, mono, sampleRate, bitDepth = 16, channels = 2, sampleFormat = 'pcm' }, expectedGen = null) {
+    if (expectedGen !== null && expectedGen !== this.loadGens[ch]) {
+      return null;
+    }
+    if (expectedGen === null) {
+      this.loadGens[ch] += 1;
+    }
     const targetRate = this.ctx ? this.ctx.sampleRate : sampleRate;
     const resampled = targetRate !== sampleRate ? resampleMonoLinear(mono, sampleRate, targetRate) : mono;
     const duration = mono.length / sampleRate;
@@ -179,20 +202,26 @@ export class MiniDawAudioClient {
    * Decode a user-dropped or file-picker audio File (WAV via wav-codec, or MP3/OGG/FLAC/M4A via Web Audio).
    */
   async loadAudioFile(ch, file) {
+    const gen = ++this.loadGens[ch];
     const arrayBuf = await file.arrayBuffer();
+    if (gen !== this.loadGens[ch]) return null;
     const isWav = file.name.toLowerCase().endsWith('.wav');
 
     if (isWav) {
       try {
         const parsed = parseWavBuffer(arrayBuf);
-        return this.loadMonoSamples(ch, {
-          name: file.name,
-          mono: parsed.mono,
-          sampleRate: parsed.sampleRate,
-          bitDepth: parsed.bitDepth,
-          channels: parsed.channels,
-          sampleFormat: parsed.sampleFormat,
-        });
+        return this.loadMonoSamples(
+          ch,
+          {
+            name: file.name,
+            mono: parsed.mono,
+            sampleRate: parsed.sampleRate,
+            bitDepth: parsed.bitDepth,
+            channels: parsed.channels,
+            sampleFormat: parsed.sampleFormat,
+          },
+          gen
+        );
       } catch (wavErr) {
         console.warn('[Mini-DAW] Custom WAV parse fallback to decodeAudioData:', wavErr);
       }
@@ -203,6 +232,7 @@ export class MiniDawAudioClient {
     const shouldClose = !this.ctx;
     try {
       const audioBuf = await decodeCtx.decodeAudioData(arrayBuf.slice(0));
+      if (gen !== this.loadGens[ch]) return null;
       const len = audioBuf.length;
       const nCh = audioBuf.numberOfChannels;
       const mono = new Float32Array(len);
@@ -213,14 +243,18 @@ export class MiniDawAudioClient {
           mono[i] += chData[i] * invCh;
         }
       }
-      return this.loadMonoSamples(ch, {
-        name: file.name,
-        mono,
-        sampleRate: audioBuf.sampleRate,
-        bitDepth: 32,
-        channels: nCh,
-        sampleFormat: 'float',
-      });
+      return this.loadMonoSamples(
+        ch,
+        {
+          name: file.name,
+          mono,
+          sampleRate: audioBuf.sampleRate,
+          bitDepth: 32,
+          channels: nCh,
+          sampleFormat: 'float',
+        },
+        gen
+      );
     } finally {
       if (shouldClose && decodeCtx.close) {
         decodeCtx.close().catch(() => {});
@@ -229,6 +263,7 @@ export class MiniDawAudioClient {
   }
 
   clearTrack(ch) {
+    this.loadGens[ch] += 1;
     this.tracks[ch] = null;
     this.trackMeta[ch] = null;
     if (this.workletNode) {

@@ -3,15 +3,64 @@
  * Compiled to libminidaw_dsp.dylib and loaded via Python ctypes with automatic
  * pure-Python fallback. Uses IEEE-754 double precision to match Python DSP math.
  */
+#include <float.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
 
 #define SQRT2_VAL 1.4142135623730951
+#define DENORMAL_FLOOR 1e-30
+
+/* Alignment- and strict-aliasing-safe scalar helpers (zero-overhead at -O3). */
+static inline int16_t _read_i16(const uint8_t *p) {
+    int16_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline int32_t _read_i32(const uint8_t *p) {
+    int32_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline float _read_f32(const uint8_t *p) {
+    float v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline double _read_f64(const uint8_t *p) {
+    double v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline void _write_i16(uint8_t *p, int16_t v) {
+    memcpy(p, &v, sizeof(v));
+}
+
+static inline void _write_i32(uint8_t *p, int32_t v) {
+    memcpy(p, &v, sizeof(v));
+}
+
+static inline double _wrap_phase(double phase, double two_pi) {
+    if (!isfinite(phase)) {
+        return 0.0;
+    }
+    if (phase >= two_pi || phase < 0.0) {
+        phase = fmod(phase, two_pi);
+        if (phase < 0.0) {
+            phase += two_pi;
+        }
+    }
+    return phase;
+}
 
 /* Decode 8/16/24/32-bit little-endian PCM WAV bytes to mono double [-1.0, 1.0]. */
 size_t dsp_decode_pcm_to_mono_f64(
@@ -21,7 +70,7 @@ size_t dsp_decode_pcm_to_mono_f64(
     int nchannels,
     double *out
 ) {
-    if (!raw || !out || nbytes == 0 || nchannels <= 0) {
+    if (!raw || !out || nbytes == 0 || sampwidth <= 0 || nchannels <= 0) {
         return 0;
     }
 
@@ -33,24 +82,23 @@ size_t dsp_decode_pcm_to_mono_f64(
 
     if (sampwidth == 2) {
         const double scale = 1.0 / 32768.0;
-        const int16_t *pcm = (const int16_t *)raw;
         if (nchannels == 1) {
             for (size_t i = 0; i < n_frames; ++i) {
-                out[i] = (double)pcm[i] * scale;
+                out[i] = (double)_read_i16(raw + i * 2) * scale;
             }
         } else if (nchannels == 2) {
             const double inv_ch = scale * 0.5;
             for (size_t i = 0; i < n_frames; ++i) {
-                size_t j = i * 2;
-                out[i] = (double)((int32_t)pcm[j] + (int32_t)pcm[j + 1]) * inv_ch;
+                const uint8_t *p = raw + i * 4;
+                out[i] = (double)((int32_t)_read_i16(p) + (int32_t)_read_i16(p + 2)) * inv_ch;
             }
         } else {
             const double inv_ch = scale / (double)nchannels;
             for (size_t f = 0; f < n_frames; ++f) {
-                size_t base = f * (size_t)nchannels;
+                const uint8_t *base = raw + f * frame_bytes;
                 int64_t total = 0;
                 for (int c = 0; c < nchannels; ++c) {
-                    total += (int64_t)pcm[base + (size_t)c];
+                    total += (int64_t)_read_i16(base + (size_t)c * 2);
                 }
                 out[f] = (double)total * inv_ch;
             }
@@ -100,18 +148,17 @@ size_t dsp_decode_pcm_to_mono_f64(
 
     if (sampwidth == 4) {
         const double scale = 1.0 / 2147483648.0;
-        const int32_t *pcm = (const int32_t *)raw;
         if (nchannels == 1) {
             for (size_t i = 0; i < n_frames; ++i) {
-                out[i] = (double)pcm[i] * scale;
+                out[i] = (double)_read_i32(raw + i * 4) * scale;
             }
         } else {
             const double inv_ch = scale / (double)nchannels;
             for (size_t f = 0; f < n_frames; ++f) {
-                size_t base = f * (size_t)nchannels;
+                const uint8_t *base = raw + f * frame_bytes;
                 int64_t total = 0;
                 for (int c = 0; c < nchannels; ++c) {
-                    total += (int64_t)pcm[base + (size_t)c];
+                    total += (int64_t)_read_i32(base + (size_t)c * 4);
                 }
                 out[f] = (double)total * inv_ch;
             }
@@ -132,16 +179,20 @@ size_t dsp_resample_linear_f64(
     double *out,
     double *out_pos
 ) {
-    if (!buf || !out || avail == 0 || max_out == 0) {
+    if (!buf || !out || avail == 0 || max_out == 0 || !isfinite(pos) || !isfinite(step) || pos < 0.0 || step < 0.0) {
         if (out_pos) {
-            *out_pos = pos;
+            *out_pos = isfinite(pos) && pos >= 0.0 ? pos : 0.0;
         }
         return 0;
     }
 
     size_t produced = 0;
     size_t last = avail - 1;
+    const double avail_d = (double)avail;
     for (size_t k = 0; k < max_out; ++k) {
+        if (!isfinite(pos) || pos < 0.0 || pos >= avail_d) {
+            break;
+        }
         size_t i0 = (size_t)pos;
         if (i0 >= avail) {
             break;
@@ -178,8 +229,15 @@ void dsp_compressor_process(
         return;
     }
 
-    double att_samples = attack_ms * 0.001 * sample_rate;
-    double rel_samples = release_ms * 0.001 * sample_rate;
+    double sr = (isfinite(sample_rate) && sample_rate > 1.0) ? sample_rate : 1.0;
+    if (!isfinite(attack_ms) || attack_ms < 0.0) attack_ms = 0.0;
+    if (!isfinite(release_ms) || release_ms < 0.0) release_ms = 0.0;
+    if (!isfinite(threshold_db)) threshold_db = 0.0;
+    if (!isfinite(ratio) || ratio < 1.0) ratio = 1.0;
+    if (!isfinite(makeup_db)) makeup_db = 0.0;
+
+    double att_samples = attack_ms * 0.001 * sr;
+    double rel_samples = release_ms * 0.001 * sr;
     if (att_samples < 1.0) att_samples = 1.0;
     if (rel_samples < 1.0) rel_samples = 1.0;
 
@@ -189,18 +247,33 @@ void dsp_compressor_process(
     double one_minus_rel = 1.0 - release_c;
 
     double thresh_lin = pow(10.0, threshold_db / 20.0);
-    double inv_thresh = 1.0 / (thresh_lin > 1e-9 ? thresh_lin : 1e-9);
+    if (!isfinite(thresh_lin) || thresh_lin < 1e-9) {
+        thresh_lin = 1e-9;
+    }
+    double inv_thresh = 1.0 / thresh_lin;
     double slope = (1.0 / ratio) - 1.0;
     double makeup_lin = pow(10.0, makeup_db / 20.0);
+    if (!isfinite(makeup_lin)) {
+        makeup_lin = 1.0;
+    }
     double env = *env_io;
+    if (!isfinite(env) || env < 0.0) {
+        env = 0.0;
+    }
 
     for (size_t i = 0; i < n; ++i) {
         double x = in[i];
+        if (!isfinite(x)) {
+            x = 0.0;
+        }
         double ax = x >= 0.0 ? x : -x;
         if (ax > env) {
             env = attack_c * env + one_minus_att * ax;
         } else {
             env = release_c * env + one_minus_rel * ax;
+        }
+        if (env < DENORMAL_FLOOR) {
+            env = 0.0;
         }
 
         double gain = makeup_lin;
@@ -231,10 +304,26 @@ void dsp_chorus_process(
     if (!in || !out || !buf || !write_idx_io || !phase_io || n == 0 || buf_len < 3) {
         return;
     }
+    if (!isfinite(sample_rate) || sample_rate <= 0.0) {
+        for (size_t i = 0; i < n; ++i) {
+            out[i] = isfinite(in[i]) ? in[i] : 0.0;
+        }
+        return;
+    }
+
+    if (!isfinite(rate)) rate = 0.0;
+    if (!isfinite(depth_ms) || depth_ms < 0.0) depth_ms = 0.0;
+    if (!isfinite(base_delay_ms) || base_delay_ms < 0.0) base_delay_ms = 0.0;
+    if (!isfinite(mix)) mix = 0.0;
+    else if (mix < 0.0) mix = 0.0;
+    else if (mix > 1.0) mix = 1.0;
 
     size_t write_idx = *write_idx_io;
-    double phase = *phase_io;
+    if (write_idx >= buf_len) {
+        write_idx %= buf_len;
+    }
     const double two_pi = 2.0 * M_PI;
+    double phase = _wrap_phase(*phase_io, two_pi);
     const double phase_inc = two_pi * rate / sample_rate;
     const double ms_to_samples = sample_rate * 0.001;
     const double base_samples = base_delay_ms * ms_to_samples;
@@ -245,10 +334,13 @@ void dsp_chorus_process(
 
     for (size_t i = 0; i < n; ++i) {
         double x = in[i];
+        if (!isfinite(x)) {
+            x = 0.0;
+        }
         buf[write_idx] = x;
 
         double d = base_samples + depth_samples * sin(phase);
-        if (d < 1.0) {
+        if (!isfinite(d) || d < 1.0) {
             d = 1.0;
         } else if (d > max_d) {
             d = max_d;
@@ -257,6 +349,9 @@ void dsp_chorus_process(
         double read_pos = (double)write_idx - d;
         if (read_pos < 0.0) {
             read_pos += buf_len_d;
+        }
+        if (read_pos < 0.0) {
+            read_pos = 0.0;
         }
 
         size_t idx0 = (size_t)read_pos;
@@ -275,10 +370,7 @@ void dsp_chorus_process(
         double wet = buf[idx0] * (1.0 - frac) + buf[idx1] * frac;
         out[i] = x * dry + wet * mix;
 
-        phase += phase_inc;
-        if (phase >= two_pi) {
-            phase -= two_pi;
-        }
+        phase = _wrap_phase(phase + phase_inc, two_pi);
 
         write_idx += 1;
         if (write_idx >= buf_len) {
@@ -303,16 +395,28 @@ void dsp_tremolo_process(
     if (!in || !out || !phase_io || n == 0) {
         return;
     }
+    if (!isfinite(sample_rate) || sample_rate <= 0.0) {
+        for (size_t i = 0; i < n; ++i) {
+            out[i] = isfinite(in[i]) ? in[i] : 0.0;
+        }
+        return;
+    }
+
+    if (!isfinite(rate)) rate = 0.0;
+    if (!isfinite(depth)) depth = 0.0;
+    else if (depth < 0.0) depth = 0.0;
+    else if (depth > 1.0) depth = 1.0;
 
     const double two_pi = 2.0 * M_PI;
     const double phase_inc = two_pi * rate / sample_rate;
-    double phase = *phase_io;
+    double phase = _wrap_phase(*phase_io, two_pi);
 
     if (depth <= 0.0) {
         for (size_t i = 0; i < n; ++i) {
-            out[i] = in[i];
+            double x = in[i];
+            out[i] = isfinite(x) ? x : 0.0;
         }
-        *phase_io = fmod(phase + phase_inc * (double)n, two_pi);
+        *phase_io = _wrap_phase(phase + phase_inc * (double)n, two_pi);
         return;
     }
 
@@ -320,12 +424,13 @@ void dsp_tremolo_process(
     const double half_depth = 0.5 * depth;
 
     for (size_t i = 0; i < n; ++i) {
-        double gain = base + half_depth * (1.0 + sin(phase));
-        out[i] = in[i] * gain;
-        phase += phase_inc;
-        if (phase >= two_pi) {
-            phase -= two_pi;
+        double x = in[i];
+        if (!isfinite(x)) {
+            x = 0.0;
         }
+        double gain = base + half_depth * (1.0 + sin(phase));
+        out[i] = x * gain;
+        phase = _wrap_phase(phase + phase_inc, two_pi);
     }
 
     *phase_io = phase;
@@ -347,29 +452,54 @@ void dsp_delay_process(
     if (!in || !out || !buf || !write_idx_io || n == 0 || buf_len < 2) {
         return;
     }
+    if (!isfinite(sample_rate) || sample_rate <= 0.0) {
+        for (size_t i = 0; i < n; ++i) {
+            out[i] = isfinite(in[i]) ? in[i] : 0.0;
+        }
+        return;
+    }
+
+    if (!isfinite(feedback)) feedback = 0.0;
+    else if (feedback < 0.0) feedback = 0.0;
+    else if (feedback > 0.95) feedback = 0.95;
+    if (!isfinite(mix)) mix = 0.0;
+    else if (mix < 0.0) mix = 0.0;
+    else if (mix > 1.0) mix = 1.0;
 
     size_t write_idx = *write_idx_io;
-    long delay_samples_l = (long)(delay_ms * sample_rate * 0.001);
-    if (delay_samples_l < 1) {
-        delay_samples_l = 1;
-    } else if ((size_t)delay_samples_l >= buf_len) {
-        delay_samples_l = (long)(buf_len - 1);
+    if (write_idx >= buf_len) {
+        write_idx %= buf_len;
     }
-    size_t delay_samples = (size_t)delay_samples_l;
+    double ds = delay_ms * sample_rate * 0.001;
+    const double max_ds = (double)(buf_len - 1);
+    if (!isfinite(ds) || ds < 1.0) {
+        ds = 1.0;
+    } else if (ds > max_ds) {
+        ds = max_ds;
+    }
+    size_t delay_samples = (size_t)ds;
     const double dry = 1.0 - mix;
 
     for (size_t i = 0; i < n; ++i) {
         double x = in[i];
+        if (!isfinite(x)) {
+            x = 0.0;
+        }
         size_t read_idx = (write_idx >= delay_samples)
             ? (write_idx - delay_samples)
             : (write_idx + buf_len - delay_samples);
 
         double delayed = buf[read_idx];
+        if (!isfinite(delayed)) {
+            delayed = 0.0;
+        }
         double fb_val = x + delayed * feedback;
         if (fb_val > 1.5) {
             fb_val = 1.5;
         } else if (fb_val < -1.5) {
             fb_val = -1.5;
+        } else if (fb_val > -DENORMAL_FLOOR && fb_val < DENORMAL_FLOOR) {
+            fb_val = 0.0;
         }
         buf[write_idx] = fb_val;
         out[i] = x * dry + delayed * mix;
@@ -405,6 +535,9 @@ void dsp_mix_channel_accum(
         double ch_peak = 0.0;
         for (size_t j = 0; j < n; ++j) {
             double s = samples[j];
+            if (!isfinite(s)) {
+                s = 0.0;
+            }
             sum_sq += s * s;
             double a = s >= 0.0 ? s : -s;
             if (a > ch_peak) {
@@ -422,6 +555,9 @@ void dsp_mix_channel_accum(
     } else {
         for (size_t j = 0; j < n; ++j) {
             double s = samples[j];
+            if (!isfinite(s)) {
+                s = 0.0;
+            }
             master_left[j] += s * l_gain;
             master_right[j] += s * r_gain;
         }
@@ -453,6 +589,8 @@ void dsp_master_pack_i16(
         for (size_t j = 0; j < n; ++j) {
             double lv = master_left[j] * master_gain;
             double rv = master_right[j] * master_gain;
+            if (!isfinite(lv)) lv = 0.0;
+            if (!isfinite(rv)) rv = 0.0;
             l_sq += lv * lv;
             r_sq += rv * rv;
             double al = lv >= 0.0 ? lv : -lv;
@@ -476,9 +614,11 @@ void dsp_master_pack_i16(
     } else {
         for (size_t j = 0; j < n; ++j) {
             double lv = master_left[j] * master_gain;
+            if (!isfinite(lv)) lv = 0.0;
             if (lv > 1.0) lv = 1.0;
             else if (lv < -1.0) lv = -1.0;
             double rv = master_right[j] * master_gain;
+            if (!isfinite(rv)) rv = 0.0;
             if (rv > 1.0) rv = 1.0;
             else if (rv < -1.0) rv = -1.0;
 
@@ -554,13 +694,13 @@ void dsp_master_pack_pcm(
     double l_pk = 0.0;
     double r_pk = 0.0;
 
-    int16_t *out16 = (int16_t *)out_bytes;
-    int32_t *out32 = (int32_t *)out_bytes;
-    size_t off24 = 0;
+    size_t off = 0;
 
     for (size_t j = 0; j < n; ++j) {
         double lv = master_left[j] * master_gain;
         double rv = master_right[j] * master_gain;
+        if (!isfinite(lv)) lv = 0.0;
+        if (!isfinite(rv)) rv = 0.0;
 
         if (compute_meters) {
             l_sq += lv * lv;
@@ -579,32 +719,38 @@ void dsp_master_pack_pcm(
         double sl = lv * scale;
         double sr = rv * scale;
         if (use_dither) {
-            sl += _rng_uniform(&local_rng) - _rng_uniform(&local_rng);
-            sr += _rng_uniform(&local_rng) - _rng_uniform(&local_rng);
+            double u1 = _rng_uniform(&local_rng);
+            double u2 = _rng_uniform(&local_rng);
+            double u3 = _rng_uniform(&local_rng);
+            double u4 = _rng_uniform(&local_rng);
+            sl += u1 - u2;
+            sr += u3 - u4;
         }
 
-        int64_t ql = (int64_t)llround(sl);
-        int64_t qr = (int64_t)llround(sr);
+        int64_t ql = (int64_t)llrint(sl);
+        int64_t qr = (int64_t)llrint(sr);
         if (ql > q_max) ql = q_max;
         else if (ql < q_min) ql = q_min;
         if (qr > q_max) qr = q_max;
         else if (qr < q_min) qr = q_min;
 
         if (bit_depth == 16) {
-            out16[j * 2] = (int16_t)ql;
-            out16[j * 2 + 1] = (int16_t)qr;
+            _write_i16(out_bytes + off, (int16_t)ql);
+            _write_i16(out_bytes + off + 2, (int16_t)qr);
+            off += 4;
         } else if (bit_depth == 24) {
             uint32_t ul = (uint32_t)(int32_t)ql;
             uint32_t ur = (uint32_t)(int32_t)qr;
-            out_bytes[off24++] = (uint8_t)(ul & 0xFFu);
-            out_bytes[off24++] = (uint8_t)((ul >> 8) & 0xFFu);
-            out_bytes[off24++] = (uint8_t)((ul >> 16) & 0xFFu);
-            out_bytes[off24++] = (uint8_t)(ur & 0xFFu);
-            out_bytes[off24++] = (uint8_t)((ur >> 8) & 0xFFu);
-            out_bytes[off24++] = (uint8_t)((ur >> 16) & 0xFFu);
+            out_bytes[off++] = (uint8_t)(ul & 0xFFu);
+            out_bytes[off++] = (uint8_t)((ul >> 8) & 0xFFu);
+            out_bytes[off++] = (uint8_t)((ul >> 16) & 0xFFu);
+            out_bytes[off++] = (uint8_t)(ur & 0xFFu);
+            out_bytes[off++] = (uint8_t)((ur >> 8) & 0xFFu);
+            out_bytes[off++] = (uint8_t)((ur >> 16) & 0xFFu);
         } else {
-            out32[j * 2] = (int32_t)ql;
-            out32[j * 2 + 1] = (int32_t)qr;
+            _write_i32(out_bytes + off, (int32_t)ql);
+            _write_i32(out_bytes + off + 4, (int32_t)qr);
+            off += 8;
         }
     }
 
@@ -648,17 +794,16 @@ size_t dsp_decode_f32_to_mono_f64(
     }
     size_t frame_bytes = (size_t)4 * (size_t)nchannels;
     size_t n_frames = nbytes / frame_bytes;
-    const float *fp = (const float *)raw;
     if (nchannels == 1) {
         for (size_t i = 0; i < n_frames; ++i) {
-            double v = (double)fp[i];
+            double v = (double)_read_f32(raw + i * 4);
             out[i] = isfinite(v) ? v : 0.0;
         }
     } else if (nchannels == 2) {
         for (size_t i = 0; i < n_frames; ++i) {
-            size_t j = i * 2;
-            double v0 = (double)fp[j];
-            double v1 = (double)fp[j + 1];
+            const uint8_t *p = raw + i * 8;
+            double v0 = (double)_read_f32(p);
+            double v1 = (double)_read_f32(p + 4);
             if (!isfinite(v0)) v0 = 0.0;
             if (!isfinite(v1)) v1 = 0.0;
             out[i] = (v0 + v1) * 0.5;
@@ -666,10 +811,10 @@ size_t dsp_decode_f32_to_mono_f64(
     } else {
         double inv_ch = 1.0 / (double)nchannels;
         for (size_t f = 0; f < n_frames; ++f) {
-            size_t base = f * (size_t)nchannels;
+            const uint8_t *base = raw + f * frame_bytes;
             double total = 0.0;
             for (int c = 0; c < nchannels; ++c) {
-                double v = (double)fp[base + (size_t)c];
+                double v = (double)_read_f32(base + (size_t)c * 4);
                 if (isfinite(v)) {
                     total += v;
                 }
@@ -692,19 +837,18 @@ size_t dsp_decode_f64_to_mono_f64(
     }
     size_t frame_bytes = (size_t)8 * (size_t)nchannels;
     size_t n_frames = nbytes / frame_bytes;
-    const double *dp = (const double *)raw;
     if (nchannels == 1) {
         for (size_t i = 0; i < n_frames; ++i) {
-            double v = dp[i];
+            double v = _read_f64(raw + i * 8);
             out[i] = isfinite(v) ? v : 0.0;
         }
     } else {
         double inv_ch = 1.0 / (double)nchannels;
         for (size_t f = 0; f < n_frames; ++f) {
-            size_t base = f * (size_t)nchannels;
+            const uint8_t *base = raw + f * frame_bytes;
             double total = 0.0;
             for (int c = 0; c < nchannels; ++c) {
-                double v = dp[base + (size_t)c];
+                double v = _read_f64(base + (size_t)c * 8);
                 if (isfinite(v)) {
                     total += v;
                 }
@@ -729,13 +873,21 @@ void dsp_master_limiter_inplace(
     if (!left || !right || !env_io || n == 0) {
         return;
     }
-    double sr = sample_rate > 1.0 ? sample_rate : 1.0;
+    double sr = (isfinite(sample_rate) && sample_rate > 1.0) ? sample_rate : 1.0;
+    if (!isfinite(release_ms) || release_ms < 0.0) release_ms = 0.0;
+    if (!isfinite(ceiling_db)) ceiling_db = -0.3;
+    if (!isfinite(pre_gain)) pre_gain = 1.0;
+
     double rel_samples = release_ms * 0.001 * sr;
     if (rel_samples < 1.0) rel_samples = 1.0;
     double release_c = exp(-1.0 / rel_samples);
     double one_minus_rel = 1.0 - release_c;
     double ceiling_lin = pow(10.0, ceiling_db / 20.0);
+    if (!isfinite(ceiling_lin) || ceiling_lin < 1e-12) ceiling_lin = 1e-12;
     double env = *env_io;
+    if (!isfinite(env) || env < 0.0) {
+        env = 0.0;
+    }
 
     for (size_t i = 0; i < n; ++i) {
         double lv = left[i] * pre_gain;
@@ -749,6 +901,9 @@ void dsp_master_limiter_inplace(
             env = pk;
         } else {
             env = release_c * env + one_minus_rel * pk;
+        }
+        if (env < DENORMAL_FLOOR) {
+            env = 0.0;
         }
         if (env > ceiling_lin && env > 1e-12) {
             double g = ceiling_lin / env;
@@ -809,6 +964,12 @@ void dsp_master_pack_f32(
             else if (lv < -1.0) lv = -1.0;
             if (rv > 1.0) rv = 1.0;
             else if (rv < -1.0) rv = -1.0;
+        } else {
+            const double fmax = (double)FLT_MAX;
+            if (lv > fmax) lv = fmax;
+            else if (lv < -fmax) lv = -fmax;
+            if (rv > fmax) rv = fmax;
+            else if (rv < -fmax) rv = -fmax;
         }
 
         out_f32[j * 2] = (float)lv;

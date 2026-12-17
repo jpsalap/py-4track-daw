@@ -1,0 +1,61 @@
+name: CI — C99 DSP, WAV & Python Tests
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install test dependencies (pytest & numpy)
+        run: |
+          python -m pip install --upgrade pip
+          pip install --no-cache-dir pytest numpy
+
+      - name: Compile C99 DSP library & syntax-check WASM engine
+        run: |
+          if [ "${RUNNER_OS}" = "macOS" ]; then
+            clang -O3 -std=c99 -shared -fPIC \
+              -Wall -Wextra -Wconversion -Wshadow -Wpedantic -Wcast-align -Werror \
+              -o libminidaw_dsp.dylib dsp_accel.c -lm
+          else
+            cc -O3 -std=c99 -shared -fPIC \
+              -Wall -Wextra -Wconversion -Wshadow -Wpedantic -Wcast-align -Werror \
+              -o libminidaw_dsp.so dsp_accel.c -lm
+          fi
+          cc -std=c99 -Wall -Wextra -Wconversion -Wshadow -Wpedantic -Wcast-align -Werror \
+            -fsyntax-only web/wasm/wasm_engine.c
+
+      - name: Run pytest suite (Native C backend)
+        env:
+          MINIDAW_DSP_BACKEND: c
+        run: pytest -v
+
+      - name: Run pytest suite (NumPy backend)
+        env:
+          MINIDAW_DSP_BACKEND: numpy
+        run: pytest -v
+
+      - name: Run pytest suite (Pure Python backend)
+        env:
+          MINIDAW_DSP_BACKEND: python
+        run: pytest -v

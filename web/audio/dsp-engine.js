@@ -12,6 +12,7 @@ const TWO_PI = Math.PI * 2.0;
 const HALF_PI = Math.PI * 0.5;
 
 function clamp(v, lo, hi) {
+  if (!Number.isFinite(v)) return lo;
   return v < lo ? lo : v > hi ? hi : v;
 }
 
