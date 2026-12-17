@@ -178,6 +178,7 @@ from engine import (
     find_recoverable_recordings,
     mix_stereo_chunk,
     pack_recorded_mono,
+    recover_recording_to_path,
     render_offline_bounce,
     resample_linear,
 )
@@ -2396,7 +2397,9 @@ class Window:
                     session_gen,
                 ),
                 name="MixerRecThread",
-                daemon=False,
+                # Async closeEvent waits up to 20s for recording finalization; daemon avoids
+                # hanging process exit if audio/disk I/O wedges past the shutdown deadline.
+                daemon=True,
             )
             self._active_thread = t
 
@@ -3003,11 +3006,17 @@ class Window:
                 if not dest.lower().endswith(".wav"):
                     dest += ".wav"
                 try:
-                    shutil.move(recovery_path, dest)
+                    repaired, rec_frames = recover_recording_to_path(recovery_path, dest)
                     self._set_status(f"Recovered recording saved: {os.path.basename(dest)}")
+                    extra = (
+                        f"\n\nReconstructed header ({rec_frames} frames); original interrupted file "
+                        f"preserved at:\n{recovery_path}"
+                        if repaired
+                        else ""
+                    )
                     self._show_info(
                         "Recording Recovered",
-                        f"Recovered audio saved to:\n{dest}",
+                        f"Recovered audio saved to:\n{dest}{extra}",
                     )
                 except Exception as exc:
                     self._show_error(
@@ -3063,7 +3072,8 @@ class Window:
                 self._shutdown_poll_timer = None
                 self._awaiting_rec_shutdown = False
                 self.root._close_handled = True
-                self._shutdown_resources()
+                # Already waited asynchronously up to 20s; never block the GUI thread again.
+                self._shutdown_resources(skip_blocking_join=True)
                 self.root.close()
 
         timer.timeout.connect(_poll_recording_exit)
@@ -3071,7 +3081,7 @@ class Window:
         timer.start()
         return True
 
-    def _shutdown_resources(self):
+    def _shutdown_resources(self, skip_blocking_join=False):
         if self._closing:
             return
         self._closing = True
@@ -3094,11 +3104,11 @@ class Window:
                 pass
         self._effect_windows.clear()
 
-        with self._state_lock:
-            t = self._active_thread
-            was_recording = self.recording
-        if t is not None and t.is_alive():
-            t.join(timeout=15.0 if was_recording else 1.5)
+        if not skip_blocking_join:
+            with self._state_lock:
+                t = self._active_thread
+            if t is not None and t.is_alive():
+                t.join(timeout=1.5)
 
     def on_close(self):
         if self._begin_async_close_if_recording():

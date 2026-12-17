@@ -7,6 +7,7 @@ from engine.recorder import (
     StreamingWavRecorder,
     find_recoverable_recordings,
     pack_recorded_mono,
+    recover_recording_to_path,
 )
 from engine.resampler import (
     StreamingWavReader,
@@ -35,6 +36,7 @@ __all__ = [
     "find_recoverable_recordings",
     "mix_stereo_chunk",
     "pack_recorded_mono",
+    "recover_recording_to_path",
     "render_offline_bounce",
     "resample_linear",
 ]

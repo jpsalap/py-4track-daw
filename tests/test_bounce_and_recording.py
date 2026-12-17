@@ -289,6 +289,132 @@ class TestOfflineBounceAndRecording(unittest.TestCase):
             unblock.set()
             rec.abort(timeout=2.0)
 
+    def test_finish_timeout_never_silently_publishes_truncated_recording(self):
+        """Regression: forced abort after finish() timeout must NEVER publish a truncated WAV."""
+        sr = 48000
+        chunk = array.array("h", [400, -400] * 128).tobytes()
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = engine.StreamingWavRecorder(
+                tmp, sr, "int16", 16, "pcm", max_queue=16, stall_timeout=2.0
+            )
+            first_done = threading.Event()
+            release_second = threading.Event()
+            orig_wf = rec._wf.writeframes
+            calls = {"n": 0}
+
+            def _slow_writeframes(data):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    orig_wf(data)
+                    first_done.set()
+                    return
+                # Block past finish(timeout=0.05) so _abort_event is set, then resume
+                # within the 1s grace window before returning.
+                release_second.wait(timeout=0.25)
+                orig_wf(data)
+
+            rec._wf.writeframes = _slow_writeframes
+
+            rec.write(chunk)
+            self.assertTrue(first_done.wait(timeout=2.0))
+            for _ in range(10):
+                rec.write(chunk)
+
+            final_path = os.path.join(tmp, "should_not_exist.wav")
+            with self.assertRaises(TimeoutError):
+                rec.finish([final_path], timeout=0.05)
+
+            self.assertFalse(
+                os.path.exists(final_path),
+                "Truncated recording must NOT be published to final_path",
+            )
+            self.assertIsNotNone(rec.recovery_path)
+            self.assertTrue(os.path.exists(rec.recovery_path))
+            with open_wav_read(rec.recovery_path) as rdr:
+                self.assertGreaterEqual(rdr.getnframes(), 256)
+
+    def test_abort_does_not_delete_file_while_writer_is_still_running(self):
+        """Regression: abort() must leave file ownership with a still-running writer thread."""
+        sr = 48000
+        chunk = array.array("h", [300, -300] * 128).tobytes()
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = engine.StreamingWavRecorder(
+                tmp, sr, "int16", 16, "pcm", max_queue=4, stall_timeout=2.0
+            )
+            entered_write = threading.Event()
+            allow_write = threading.Event()
+            orig_wf = rec._wf.writeframes
+
+            def _blocked_writeframes(data):
+                entered_write.set()
+                allow_write.wait(timeout=3.0)
+                orig_wf(data)
+
+            rec._wf.writeframes = _blocked_writeframes
+            tmp_path = rec.tmp_path
+            rec.write(chunk)
+            self.assertTrue(entered_write.wait(timeout=2.0))
+
+            # abort() times out while writer is still blocked with bytes_written == 0
+            res = rec.abort(timeout=0.05)
+            self.assertIsNone(res)
+            self.assertTrue(rec._thread.is_alive())
+            self.assertTrue(
+                os.path.exists(tmp_path),
+                "abort() deleted temp file while writer thread was still alive!",
+            )
+
+            # Now unblock the writer; it finishes writing and promotes the file itself
+            allow_write.set()
+            rec._thread.join(timeout=2.0)
+            self.assertFalse(rec._thread.is_alive())
+            self.assertIsNotNone(rec.recovery_path)
+            self.assertTrue(os.path.exists(rec.recovery_path))
+            with open_wav_read(rec.recovery_path) as rdr:
+                self.assertEqual(rdr.getnframes(), 256)
+
+    def test_unfinalized_float32_wav_crash_detection_and_repair(self):
+        """Regression: crash-interrupted 32-bit float WAVs (0-frame header) are detected & repaired."""
+        sr = 48000
+        samples = array.array("f", [0.125 * ((i % 7) - 3) for i in range(256)])
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Simulate abrupt SIGKILL before close(): header has data_size=0, payload exists on disk
+            crashed = os.path.join(tmp, ".minidaw_rec_crash.tmp.wav")
+            wf = open_wav_write(crashed, 1, sr, bit_depth=32, sample_format="float")
+            wf.writeframes(samples.tobytes())
+            wf._fp.flush()
+            # Close underlying fd directly without calling wf.close() (simulating process crash)
+            wf._fp.close()
+            wf._fp = None
+
+            found = engine.find_recoverable_recordings(tmp)
+            self.assertIn(crashed, found)
+
+            repaired_dst = os.path.join(tmp, "repaired_take.wav")
+            was_repaired, frames = engine.recover_recording_to_path(crashed, repaired_dst)
+            self.assertTrue(was_repaired)
+            self.assertEqual(frames, 256)
+            # Original interrupted file must remain untouched
+            self.assertTrue(os.path.exists(crashed))
+            with open_wav_read(repaired_dst) as rdr:
+                self.assertEqual(rdr.getsampleformat(), "float")
+                self.assertEqual(rdr.getnframes(), 256)
+                out_f = array.array("f")
+                out_f.frombytes(rdr.readframes(256))
+                for a, b in zip(samples, out_f):
+                    self.assertAlmostEqual(a, b, places=6)
+
+            # 2. Verify periodic checkpoint() makes an open float32 WAV immediately readable
+            cp_path = os.path.join(tmp, "checkpointed.wav")
+            wf2 = open_wav_write(cp_path, 1, sr, bit_depth=32, sample_format="float")
+            try:
+                wf2.writeframes(samples.tobytes())
+                wf2.checkpoint()
+                with open_wav_read(cp_path) as rdr2:
+                    self.assertEqual(rdr2.getnframes(), 256)
+            finally:
+                wf2.close()
+
     def test_channel_state_rejects_invalid_effect_name(self):
         ch = window.ChannelState(0)
         with self.assertRaises(ValueError):

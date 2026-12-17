@@ -4,7 +4,9 @@ Supports integer PCM (8/16/24/32-bit, format tag 1) as well as IEEE-754
 floating-point WAV (32-bit & 64-bit, format tag 3) and WAVE_FORMAT_EXTENSIBLE (0xFFFE).
 Exposes a drop-in wave.Wave_read / wave.Wave_write compatible interface.
 """
+import os
 import struct
+import tempfile
 import wave
 
 WAVE_FORMAT_PCM = 1
@@ -153,6 +155,15 @@ class WavReader:
         usable = actual_frames * self._frame_bytes
         return raw[:usable] if len(raw) != usable else raw
 
+    def checkpoint(self):
+        """Update RIFF/fact/data sizes in place and flush so abrupt termination stays readable."""
+        if self._fp is None:
+            return
+        nframes = self._bytes_written // self._frame_bytes
+        self._write_header(self._bytes_written, nframes)
+        self._fp.seek(0, 2)
+        self._fp.flush()
+
     def close(self):
         if self._fp is not None:
             try:
@@ -233,6 +244,15 @@ class _Float32WavWriter:
         self._fp.write(raw_bytes)
         self._bytes_written = new_size
 
+    def checkpoint(self):
+        """Update RIFF/fact/data sizes in place and flush so abrupt termination stays readable."""
+        if self._fp is None:
+            return
+        nframes = self._bytes_written // self._frame_bytes
+        self._write_header(self._bytes_written, nframes)
+        self._fp.seek(0, 2)
+        self._fp.flush()
+
     def close(self):
         if self._fp is not None:
             try:
@@ -251,6 +271,143 @@ class _Float32WavWriter:
     def __exit__(self, exc_type, exc, tb):
         self.close()
         return False
+
+
+def inspect_wav_payload(filepath):
+    """Inspect a WAV file's fmt/data chunks, including unfinalized payloads where header size is 0.
+
+    Returns a metadata dict if the file has valid RIFF/WAVE/fmt/data headers, else None.
+    """
+    try:
+        with open(filepath, "rb") as fp:
+            riff = fp.read(12)
+            if len(riff) < 12 or riff[:4] != b"RIFF" or riff[8:12] != b"WAVE":
+                return None
+
+            fp.seek(0, 2)
+            file_size = fp.tell()
+            fp.seek(12)
+
+            fmt_parsed = False
+            data_found = False
+            nch = fr = bits = sw = 0
+            sfmt = "pcm"
+            data_offset = 0
+            header_data_size = 0
+
+            while fp.tell() + 8 <= file_size:
+                hdr = fp.read(8)
+                if len(hdr) < 8:
+                    break
+                chunk_id, chunk_size = struct.unpack("<4sI", hdr)
+                chunk_start = fp.tell()
+
+                if chunk_id == b"fmt ":
+                    if chunk_size < 16:
+                        return None
+                    fmt_bytes = fp.read(min(chunk_size, 64))
+                    if len(fmt_bytes) < 16:
+                        return None
+                    audio_fmt, nch, fr, _br, _ba, bits = struct.unpack_from("<HHIIHH", fmt_bytes, 0)
+                    if audio_fmt == WAVE_FORMAT_EXTENSIBLE:
+                        if len(fmt_bytes) < 40 or fmt_bytes[28:40] != _GUID_TAIL:
+                            return None
+                        audio_fmt = struct.unpack_from("<I", fmt_bytes, 24)[0]
+                    if audio_fmt == WAVE_FORMAT_PCM and bits in (8, 16, 24, 32):
+                        sfmt = "pcm"
+                    elif audio_fmt == WAVE_FORMAT_IEEE_FLOAT and bits in (32, 64):
+                        sfmt = "float"
+                    else:
+                        return None
+                    if nch <= 0 or fr <= 0:
+                        return None
+                    sw = bits // 8
+                    fmt_parsed = True
+                elif chunk_id == b"data":
+                    data_offset = chunk_start
+                    header_data_size = chunk_size
+                    data_found = True
+                    if fmt_parsed:
+                        break
+
+                next_pos = chunk_start + chunk_size + (chunk_size & 1)
+                if next_pos < chunk_start or next_pos > file_size:
+                    break
+                fp.seek(next_pos)
+
+            if not (fmt_parsed and data_found):
+                return None
+            frame_bytes = nch * sw
+            if frame_bytes <= 0:
+                return None
+            avail_bytes = max(0, file_size - data_offset)
+            payload_frames = avail_bytes // frame_bytes
+            payload_bytes = payload_frames * frame_bytes
+            header_frames = min(header_data_size, avail_bytes) // frame_bytes
+            return {
+                "channels": int(nch),
+                "sample_rate": int(fr),
+                "sampwidth": int(sw),
+                "bit_depth": int(bits),
+                "sample_format": sfmt,
+                "data_offset": data_offset,
+                "header_data_size": int(header_data_size),
+                "payload_bytes": int(payload_bytes),
+                "header_frames": int(header_frames),
+                "payload_frames": int(payload_frames),
+                "needs_repair": (header_data_size == 0 and payload_frames > 0)
+                or (payload_frames > header_frames),
+            }
+    except OSError:
+        return None
+
+
+def repair_unfinalized_wav_copy(src_path, dst_path):
+    """Rebuild a valid WAV copy from an unfinalized recording while leaving src_path untouched.
+
+    Returns the number of recovered audio frames.
+    """
+    info = inspect_wav_payload(src_path)
+    if info is None or info["payload_frames"] <= 0:
+        raise wave.Error("No recoverable audio payload found in WAV file")
+    if info["sample_format"] == "float" and info["bit_depth"] != 32:
+        raise ValueError(f"Cannot repair unsupported float bit depth: {info['bit_depth']}-bit")
+
+    dst_dir = os.path.dirname(os.path.abspath(dst_path)) or "."
+    os.makedirs(dst_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".minidaw_repair_", suffix=".tmp.wav", dir=dst_dir)
+    os.close(fd)
+    try:
+        with open(src_path, "rb") as src_fp:
+            src_fp.seek(info["data_offset"])
+            remaining = info["payload_bytes"]
+            with open_wav_write(
+                tmp_path,
+                info["channels"],
+                info["sample_rate"],
+                bit_depth=info["bit_depth"],
+                sample_format=info["sample_format"],
+            ) as out_wf:
+                while remaining > 0:
+                    chunk = src_fp.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    # Keep frame alignment on unexpected EOF
+                    frame_bytes = info["channels"] * info["sampwidth"]
+                    usable = (len(chunk) // frame_bytes) * frame_bytes
+                    if usable > 0:
+                        out_wf.writeframes(chunk[:usable])
+                    remaining -= len(chunk)
+        os.replace(tmp_path, dst_path)
+        tmp_path = None
+        return info["payload_frames"]
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def open_wav_read(filepath):

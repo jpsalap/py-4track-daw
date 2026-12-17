@@ -13,10 +13,17 @@ try:
 except Exception:
     _dsp = None
 
-from wav_io import open_wav_read, open_wav_write
+from wav_io import (
+    inspect_wav_payload,
+    open_wav_read,
+    open_wav_write,
+    repair_unfinalized_wav_copy,
+)
 
 RECOVERY_PREFIX = "Mini-DAW_Recovery_"
 _LEGACY_TMP_PREFIX = ".minidaw_rec_"
+_CHECKPOINT_INTERVAL_SEC = 1.0
+_CHECKPOINT_INTERVAL_BYTES = 65536
 
 
 def pack_recorded_mono(raw_bytes, captured_fmt, target_bitdepth=16, target_sample_format="pcm"):
@@ -136,7 +143,11 @@ def _unique_recovery_path(out_dir):
 
 
 def find_recoverable_recordings(search_dir):
-    """Return paths of readable, non-empty interrupted recording files (newest first)."""
+    """Return paths of readable or repairable non-empty interrupted recordings (newest first).
+
+    Detects finalized recovery WAVs as well as unfinalized PCM and 32-bit float WAV files
+    whose headers still report 0 frames after an abrupt process crash.
+    """
     if not search_dir or not os.path.isdir(search_dir):
         return []
     candidates = []
@@ -152,15 +163,32 @@ def find_recoverable_recordings(search_dir):
         full_path = os.path.join(search_dir, name)
         if not os.path.isfile(full_path):
             continue
-        try:
-            with open_wav_read(full_path) as rdr:
-                if rdr.getnframes() > 0:
-                    mtime = os.path.getmtime(full_path)
-                    candidates.append((mtime, full_path))
-        except Exception:
-            continue
+        info = inspect_wav_payload(full_path)
+        if info is not None and info["payload_frames"] > 0:
+            try:
+                mtime = os.path.getmtime(full_path)
+            except OSError:
+                mtime = 0.0
+            candidates.append((mtime, full_path))
     candidates.sort(key=lambda item: item[0], reverse=True)
     return [p for _mtime, p in candidates]
+
+
+def recover_recording_to_path(src_path, dst_path):
+    """Save a recoverable WAV to dst_path, repairing a copy if its header was not finalized.
+
+    If ``src_path`` has an unfinalized header (e.g., 32-bit float or PCM after a crash),
+    repairs into a fresh valid WAV at ``dst_path`` while preserving ``src_path`` untouched.
+    Returns ``(repaired_bool, recovered_frames)``.
+    """
+    info = inspect_wav_payload(src_path)
+    if info is None or info["payload_frames"] <= 0:
+        raise ValueError(f"No recoverable audio payload found in {src_path}")
+    if info["needs_repair"]:
+        frames = repair_unfinalized_wav_copy(src_path, dst_path)
+        return True, frames
+    shutil.move(src_path, dst_path)
+    return False, info["header_frames"]
 
 
 class StreamingWavRecorder:
@@ -186,6 +214,10 @@ class StreamingWavRecorder:
         self._queue = queue.Queue(maxsize=max_queue)
         self._drain_event = threading.Event()
         self._abort_event = threading.Event()
+        self._writer_closed_event = threading.Event()
+        self._file_lock = threading.Lock()
+        self._defer_cleanup_to_writer = False
+        self._drained_cleanly = False
         self._error = None
         self._bytes_written = 0
         self._closed = False
@@ -203,8 +235,10 @@ class StreamingWavRecorder:
             bit_depth=self._bit_depth,
             sample_format=self._sample_format,
         )
+        # Daemon thread avoids wedging Python exit on permanently hung disk mounts;
+        # normal shutdown & finish() explicitly wait for clean drain before closing.
         self._thread = threading.Thread(
-            target=self._writer_loop, name="MixerRecDiskWriter", daemon=False
+            target=self._writer_loop, name="MixerRecDiskWriter", daemon=True
         )
         self._thread.start()
 
@@ -243,12 +277,16 @@ class StreamingWavRecorder:
                 continue
 
     def _writer_loop(self):
+        last_cp_time = time.monotonic()
+        last_cp_bytes = 0
+        has_checkpoint = hasattr(self._wf, "checkpoint")
         try:
             while not self._abort_event.is_set():
                 try:
                     chunk = self._queue.get(timeout=0.05)
                 except queue.Empty:
                     if self._drain_event.is_set():
+                        self._drained_cleanly = True
                         break
                     continue
                 packed = pack_recorded_mono(
@@ -257,6 +295,15 @@ class StreamingWavRecorder:
                 if packed:
                     self._wf.writeframes(packed)
                     self._bytes_written += len(packed)
+                    if has_checkpoint:
+                        now = time.monotonic()
+                        if (
+                            self._bytes_written - last_cp_bytes >= _CHECKPOINT_INTERVAL_BYTES
+                            or now - last_cp_time >= _CHECKPOINT_INTERVAL_SEC
+                        ):
+                            self._wf.checkpoint()
+                            last_cp_bytes = self._bytes_written
+                            last_cp_time = now
         except Exception as exc:
             self._error = exc
         finally:
@@ -265,23 +312,38 @@ class StreamingWavRecorder:
             except Exception as close_exc:
                 if self._error is None:
                     self._error = close_exc
+            with self._file_lock:
+                self._writer_closed_event.set()
+                if self._defer_cleanup_to_writer:
+                    if self._bytes_written > 0:
+                        self._promote_to_recovery_file_unlocked()
+                    else:
+                        self._remove_tmp_quietly_unlocked()
 
     def _stop_writer(self, timeout):
-        """Signal the writer thread to drain/stop without ever blocking on a full queue."""
+        """Signal writer to drain/stop without blocking on a full queue.
+
+        Returns one of:
+          - 'drained': writer processed all queued items cleanly and closed the file
+          - 'aborted': writer closed the file after forced abort or write error
+          - 'running': writer is still alive past timeout (still owns the temp file)
+        """
         if not self._closed:
             self._closed = True
             self._drain_event.set()
         if self._thread.is_alive():
-            self._thread.join(timeout=timeout)
+            self._thread.join(timeout=max(0.0, float(timeout)))
             if self._thread.is_alive():
                 self._abort_event.set()
                 self._thread.join(timeout=1.0)
-                if self._thread.is_alive():
-                    return False
-        return True
+        if not self._writer_closed_event.is_set() or self._thread.is_alive():
+            return "running"
+        if self._drained_cleanly and self._error is None and not self._abort_event.is_set():
+            return "drained"
+        return "aborted"
 
-    def _promote_to_recovery_file(self):
-        """Rename non-empty temp WAV to a visible (non-dot) recovery filename."""
+    def _promote_to_recovery_file_unlocked(self):
+        """Rename non-empty temp WAV to a visible (non-dot) recovery filename (caller holds _file_lock)."""
         if self.recovery_path and os.path.exists(self.recovery_path):
             return self.recovery_path
         if not self._tmp_path or not os.path.exists(self._tmp_path):
@@ -297,25 +359,40 @@ class StreamingWavRecorder:
             return self._tmp_path
 
     def finish(self, out_paths=None, timeout=30.0):
-        """Flush queued audio, close temp WAV, and atomically publish to out_paths."""
-        stopped = self._stop_writer(timeout=timeout)
-        if not stopped:
-            raise TimeoutError("Timed out waiting for recording disk writer to finish")
+        """Flush all queued audio, close temp WAV, and atomically publish only on clean drain."""
+        state = self._stop_writer(timeout=timeout)
+        with self._file_lock:
+            if state == "running":
+                # Writer still owns the open file handle; defer cleanup/recovery to it.
+                self._defer_cleanup_to_writer = True
+                raise TimeoutError("Timed out waiting for recording disk writer to finish")
 
-        if self._error is not None:
-            if self._bytes_written == 0:
-                self._remove_tmp_quietly()
-            else:
-                self._promote_to_recovery_file()
-            raise self._error
+            if self._error is not None:
+                if self._bytes_written == 0:
+                    self._remove_tmp_quietly_unlocked()
+                else:
+                    self._promote_to_recovery_file_unlocked()
+                raise self._error
 
-        if self._bytes_written == 0 or not out_paths:
-            self._remove_tmp_quietly()
-            return 0
+            if state != "drained":
+                # Forced abort after timeout: NEVER silently publish a truncated file.
+                if self._bytes_written == 0:
+                    self._remove_tmp_quietly_unlocked()
+                else:
+                    self._promote_to_recovery_file_unlocked()
+                raise TimeoutError(
+                    "Recording finalization timed out before all buffered audio was written; "
+                    "partial audio preserved for recovery"
+                )
 
-        primary = out_paths[0]
-        os.replace(self._tmp_path, primary)
-        self._tmp_path = None
+            if self._bytes_written == 0 or not out_paths:
+                self._remove_tmp_quietly_unlocked()
+                return 0
+
+            primary = out_paths[0]
+            os.replace(self._tmp_path, primary)
+            self._tmp_path = None
+
         for extra_path in out_paths[1:]:
             extra_dir = os.path.dirname(os.path.abspath(extra_path)) or "."
             fd, copy_tmp = tempfile.mkstemp(
@@ -335,14 +412,18 @@ class StreamingWavRecorder:
         return self._bytes_written
 
     def abort(self, timeout=10.0):
-        """Stop writer safely; delete empty temp file or promote non-empty recovery WAV."""
-        self._stop_writer(timeout=timeout)
-        if self._bytes_written == 0:
-            self._remove_tmp_quietly()
-            return None
-        return self._promote_to_recovery_file()
+        """Stop writer safely; never touch the file if the writer is still active."""
+        state = self._stop_writer(timeout=timeout)
+        with self._file_lock:
+            if state == "running":
+                self._defer_cleanup_to_writer = True
+                return None
+            if self._bytes_written == 0:
+                self._remove_tmp_quietly_unlocked()
+                return None
+            return self._promote_to_recovery_file_unlocked()
 
-    def _remove_tmp_quietly(self):
+    def _remove_tmp_quietly_unlocked(self):
         if self._tmp_path and os.path.exists(self._tmp_path):
             try:
                 os.remove(self._tmp_path)
