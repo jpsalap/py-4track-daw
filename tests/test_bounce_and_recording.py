@@ -4,12 +4,14 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
+import engine
 import window
 from wav_io import open_wav_read, open_wav_write
 
@@ -171,22 +173,121 @@ class TestOfflineBounceAndRecording(unittest.TestCase):
                     self.assertEqual(rdr.getframerate(), sr)
                     self.assertEqual(rdr.getnframes(), 256 * 4)
 
-            # 32-bit float streaming + abort recovery check
+            # 32-bit float streaming + abort recovery check (must be visible non-dot filename)
             rec_f = window.StreamingWavRecorder(tmp, sr, "float32", 32, "float")
             fchunk = array.array("f", [0.25, -0.25] * 64).tobytes()
             rec_f.write(fchunk)
             recovery = rec_f.abort()
             self.assertIsNotNone(recovery)
             self.assertTrue(os.path.exists(recovery))
+            self.assertFalse(
+                os.path.basename(recovery).startswith("."),
+                f"Recovery file should not be hidden: {recovery}",
+            )
+            self.assertTrue(os.path.basename(recovery).startswith(engine.RECOVERY_PREFIX))
             with open_wav_read(recovery) as rdr:
                 self.assertEqual(rdr.getsampleformat(), "float")
                 self.assertEqual(rdr.getnframes(), 128)
+            self.assertIn(recovery, engine.find_recoverable_recordings(tmp))
 
             # Empty abort cleans up temp file
             rec_empty = window.StreamingWavRecorder(tmp, sr, "int16", 16, "pcm")
             tmp_empty = rec_empty.tmp_path
             self.assertIsNone(rec_empty.abort())
             self.assertFalse(os.path.exists(tmp_empty))
+
+    def test_full_queue_with_disk_failure_does_not_deadlock(self):
+        """High-priority regression: full queue + failed disk writer must never block finish/abort/write."""
+        sr = 48000
+        chunk = array.array("h", [500, -500] * 128).tobytes()
+
+        for finalize_mode in ("finish", "abort"):
+            with tempfile.TemporaryDirectory() as tmp:
+                rec = engine.StreamingWavRecorder(
+                    tmp, sr, "int16", 16, "pcm", max_queue=2, stall_timeout=1.0
+                )
+                first_done = threading.Event()
+                release_fail = threading.Event()
+                orig_writeframes = rec._wf.writeframes
+                calls = {"n": 0}
+
+                def _failing_writeframes(data):
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        orig_writeframes(data)
+                        first_done.set()
+                        return
+                    # Hold until queue is completely full, then simulate ENOSPC
+                    release_fail.wait(timeout=2.0)
+                    raise OSError("Simulated disk full (ENOSPC)")
+
+                rec._wf.writeframes = _failing_writeframes
+
+                # Chunk 1 succeeds on disk
+                rec.write(chunk)
+                self.assertTrue(first_done.wait(timeout=2.0))
+
+                # Chunk 2 enters _failing_writeframes and blocks; chunks 3 & 4 fill max_queue=2
+                rec.write(chunk)
+                rec.write(chunk)
+                rec.write(chunk)
+
+                # Release the failure so writer terminates while queue is still full
+                release_fail.set()
+                rec._thread.join(timeout=2.0)
+                self.assertFalse(rec._thread.is_alive(), "Writer thread should have exited on disk error")
+                self.assertTrue(rec._queue.full(), "Queue should remain full after writer crash")
+
+                t0 = time.monotonic()
+                with self.assertRaises(OSError):
+                    rec.write(chunk)
+                self.assertLess(time.monotonic() - t0, 1.0, "write() blocked on dead writer")
+
+                t1 = time.monotonic()
+                if finalize_mode == "finish":
+                    with self.assertRaises(OSError):
+                        rec.finish([os.path.join(tmp, "final.wav")], timeout=2.0)
+                    recovery = rec.recovery_path
+                else:
+                    recovery = rec.abort(timeout=2.0)
+                self.assertLess(
+                    time.monotonic() - t1,
+                    1.0,
+                    f"{finalize_mode}() deadlocked on full queue + dead writer",
+                )
+
+                # Partial audio written before disk failure must be preserved visibly
+                self.assertIsNotNone(recovery)
+                self.assertTrue(os.path.exists(recovery))
+                self.assertFalse(os.path.basename(recovery).startswith("."))
+                with open_wav_read(recovery) as rdr:
+                    self.assertEqual(rdr.getnframes(), 256)
+
+    def test_stalled_disk_writer_times_out_cleanly(self):
+        """A live but stalled disk writer must raise TimeoutError instead of hanging forever."""
+        sr = 48000
+        chunk = array.array("h", [100, -100] * 64).tobytes()
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = engine.StreamingWavRecorder(
+                tmp, sr, "int16", 16, "pcm", max_queue=1, stall_timeout=0.15
+            )
+            unblock = threading.Event()
+
+            def _stalled_writeframes(_data):
+                unblock.wait(timeout=2.0)
+
+            rec._wf.writeframes = _stalled_writeframes
+            rec.write(chunk)  # picked up by writer and stalls inside _stalled_writeframes
+            rec.write(chunk)  # fills max_queue=1
+
+            t0 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                rec.write(chunk)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.0, f"Stalled write waited too long: {elapsed:.2f}s")
+
+            unblock.set()
+            rec.abort(timeout=2.0)
 
     def test_channel_state_rejects_invalid_effect_name(self):
         ch = window.ChannelState(0)

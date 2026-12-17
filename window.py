@@ -1,20 +1,13 @@
 """Mini-DAW: 4-Channel Python Audio Mixer, Multitrack Recorder & Waveform Arrange View (PySide6)."""
 
 import array
-import ctypes
 import math
 import os
-import queue
-import random
 import re
 import shutil
 import sys
-import tempfile
 import threading
 import time
-import wave
-from collections import namedtuple
-from concurrent.futures import ThreadPoolExecutor
 
 try:
     import dsp_accel as _dsp
@@ -22,8 +15,8 @@ except Exception:
     _dsp = None
 
 try:
-    from PySide6.QtCore import QEvent, QObject, QRect, QSettings, Qt, QTimer, Signal
-    from PySide6.QtGui import QAction, QActionGroup, QFont, QKeySequence
+    from PySide6.QtCore import QEvent, QObject, QRect, QSettings, Qt, QTimer, QUrl, Signal
+    from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QFont, QKeySequence
     from PySide6.QtWidgets import (
         QApplication,
         QFileDialog,
@@ -35,6 +28,7 @@ try:
         QMainWindow,
         QMessageBox,
         QProgressBar,
+        QProgressDialog,
         QPushButton,
         QSizePolicy,
         QSplitter,
@@ -166,1707 +160,27 @@ def unique_recording_paths(base_dir, base_name, armed_indices):
         suffix = f"_{take}"
 
 
-def _audible_tail_indices(snapshots, master_gain=1.0):
-    """Return indices of loaded, audible channels with any tail-producing FX (Delay or Chorus)."""
-    if float(master_gain) <= 0.0:
-        return []
-    any_solo = any(s.solo for s in snapshots)
-    return [
-        idx
-        for idx, s in enumerate(snapshots)
-        if s.filepath
-        and (s.delay_enabled or s.chorus_enabled)
-        and (not s.mute)
-        and (not any_solo or s.solo)
-        and s.volume > 0.0
-    ]
-
-
-def _estimate_effect_tail_frames(
-    tail_indices, snapshots, session_rate, step_frames, offline_procs=None, max_tail_sec=15.0
-):
-    """Compute (silence_cycle_frames, max_tail_frames) across Delay and Chorus tails.
-
-    ``silence_cycle_frames`` is the uninterrupted silence duration required before
-    terminating tail ring-out early (at least one full delay/chorus cycle + one step),
-    preventing premature cutoff of sparse feedback echoes or fully-wet chorus impulses.
-    """
-    max_cycle_ms = 0.0
-    max_total_frames = 0
-    has_delay = False
-    cap_frames = max(step_frames, int(session_rate * max_tail_sec))
-
-    for idx in tail_indices:
-        snap = snapshots[idx]
-        if offline_procs is not None:
-            chorus_proc = offline_procs[idx][1]
-            delay_proc = offline_procs[idx][3]
-        else:
-            chorus_proc = snap.chorus
-            delay_proc = snap.delay
-
-        if snap.chorus_enabled and chorus_proc is not None:
-            _r, depth_ms, base_ms, mix = chorus_proc.get_params()
-            if mix > 0.0:
-                chorus_ms = base_ms + depth_ms
-                if chorus_ms > max_cycle_ms:
-                    max_cycle_ms = chorus_ms
-                c_frames = int(math.ceil(chorus_ms * session_rate / 1000.0)) + step_frames * 2
-                if c_frames > max_total_frames:
-                    max_total_frames = c_frames
-
-        if snap.delay_enabled and delay_proc is not None:
-            delay_ms, fb, mix = delay_proc.get_params()
-            if mix > 0.0:
-                has_delay = True
-                if delay_ms > max_cycle_ms:
-                    max_cycle_ms = delay_ms
-                cycle_frames = max(1, int(math.ceil(delay_ms * session_rate / 1000.0)))
-                if fb <= 1e-3:
-                    cycles = 2
-                else:
-                    cycles = max(2, int(math.ceil(math.log(1e-4) / math.log(min(0.99, fb)))) + 1)
-                est = min(cap_frames, cycle_frames * cycles + step_frames)
-                if est > max_total_frames:
-                    max_total_frames = est
-
-    if max_cycle_ms <= 0.0:
-        return 0, 0
-
-    silence_cycle_frames = int(math.ceil(max_cycle_ms * session_rate / 1000.0)) + step_frames
-    if has_delay:
-        tail_frames = max(int(session_rate * 2.5), silence_cycle_frames * 2, max_total_frames)
-    else:
-        tail_frames = max(silence_cycle_frames, max_total_frames)
-    return silence_cycle_frames, min(cap_frames, tail_frames)
-
-
-def _estimate_delay_tail_frames(delay_procs, session_rate, step_frames, max_tail_sec=15.0):
-    """Compute (silence_cycle_frames, max_tail_frames) for Delay processors."""
-    max_delay_ms = 0.0
-    max_total_frames = 0
-    cap_frames = max(step_frames, int(session_rate * max_tail_sec))
-    for proc in delay_procs:
-        delay_ms, fb, _mix = proc.get_params()
-        if delay_ms > max_delay_ms:
-            max_delay_ms = delay_ms
-        cycle_frames = max(1, int(math.ceil(delay_ms * session_rate / 1000.0)))
-        if fb <= 1e-3:
-            cycles = 2
-        else:
-            cycles = max(2, int(math.ceil(math.log(1e-4) / math.log(min(0.99, fb)))) + 1)
-        est = min(cap_frames, cycle_frames * cycles + step_frames)
-        if est > max_total_frames:
-            max_total_frames = est
-    min_tail_frames = int(math.ceil(max_delay_ms * session_rate / 1000.0)) + step_frames
-    tail_frames = max(int(session_rate * 2.5), min_tail_frames * 2, max_total_frames)
-    return min_tail_frames, min(cap_frames, tail_frames)
-
-
-class StreamingWavRecorder:
-    """Bounded-memory background disk WAV recorder with atomic finalization."""
-
-    def __init__(self, out_dir, sample_rate, cap_fmt, bit_depth, sample_format, max_queue=64):
-        os.makedirs(out_dir, exist_ok=True)
-        self._out_dir = out_dir
-        self._sample_rate = int(sample_rate)
-        self._cap_fmt = cap_fmt
-        self._bit_depth = int(bit_depth)
-        self._sample_format = sample_format
-        self._queue = queue.Queue(maxsize=max_queue)
-        self._error = None
-        self._bytes_written = 0
-        self._closed = False
-
-        fd, tmp_path = tempfile.mkstemp(
-            prefix=".minidaw_rec_", suffix=".tmp.wav", dir=out_dir
-        )
-        os.close(fd)
-        self._tmp_path = tmp_path
-        self._wf = open_wav_write(
-            tmp_path, 1, self._sample_rate, bit_depth=self._bit_depth, sample_format=self._sample_format
-        )
-        self._thread = threading.Thread(
-            target=self._writer_loop, name="MixerRecDiskWriter", daemon=False
-        )
-        self._thread.start()
-
-    @property
-    def tmp_path(self):
-        return self._tmp_path
-
-    def write(self, raw_chunk):
-        if self._error is not None:
-            raise self._error
-        if raw_chunk:
-            self._queue.put(raw_chunk)
-
-    def _writer_loop(self):
-        try:
-            while True:
-                chunk = self._queue.get()
-                if chunk is None:
-                    break
-                packed = pack_recorded_mono(
-                    chunk, self._cap_fmt, self._bit_depth, self._sample_format
-                )
-                if packed:
-                    self._wf.writeframes(packed)
-                    self._bytes_written += len(packed)
-        except Exception as exc:
-            self._error = exc
-        finally:
-            try:
-                self._wf.close()
-            except Exception as close_exc:
-                if self._error is None:
-                    self._error = close_exc
-
-    def finish(self, out_paths=None):
-        """Flush queued audio, close temp WAV, and atomically publish to out_paths."""
-        if not self._closed:
-            self._closed = True
-            self._queue.put(None)
-            self._thread.join()
-
-        if self._error is not None:
-            if self._bytes_written == 0:
-                self._remove_tmp_quietly()
-            raise self._error
-
-        if self._bytes_written == 0 or not out_paths:
-            self._remove_tmp_quietly()
-            return 0
-
-        primary = out_paths[0]
-        os.replace(self._tmp_path, primary)
-        self._tmp_path = None
-        for extra_path in out_paths[1:]:
-            extra_dir = os.path.dirname(os.path.abspath(extra_path)) or "."
-            fd, copy_tmp = tempfile.mkstemp(
-                prefix=".minidaw_rec_dup_", suffix=".tmp.wav", dir=extra_dir
-            )
-            os.close(fd)
-            try:
-                shutil.copy2(primary, copy_tmp)
-                os.replace(copy_tmp, extra_path)
-            except Exception:
-                try:
-                    if os.path.exists(copy_tmp):
-                        os.remove(copy_tmp)
-                except OSError:
-                    pass
-                raise
-        return self._bytes_written
-
-    def abort(self):
-        """Stop writer thread; delete empty temp file or preserve non-empty recovery file."""
-        if not self._closed:
-            self._closed = True
-            self._queue.put(None)
-            self._thread.join()
-        if self._bytes_written == 0:
-            self._remove_tmp_quietly()
-            return None
-        return self._tmp_path
-
-    def _remove_tmp_quietly(self):
-        if self._tmp_path and os.path.exists(self._tmp_path):
-            try:
-                os.remove(self._tmp_path)
-            except OSError:
-                pass
-            self._tmp_path = None
-
-
-def render_offline_bounce(
-    channel_states,
-    out_path,
-    master_gain=1.0,
-    bit_depth=16,
-    sample_format="pcm",
-    use_dither=True,
-    master_limiter=None,
-    default_rate=44100,
-    stop_event=None,
-    on_progress=None,
-):
-    """Render an offline stereo mix atomically via temp file + os.replace().
-
-    Pre-existing files at ``out_path`` are never modified or deleted if the bounce is
-    cancelled or encounters an error.
-    """
-    wav_handles = [None] * len(channel_states)
-    readers = [None] * len(channel_states)
-    use_c = _dsp is not None and _dsp.AVAILABLE
-    use_np = (not use_c) and (_dsp is not None and _dsp.USE_NUMPY)
-    chunk_size = 65536 if (use_c or use_np) else 4096
-    tail_step = 4096
-
-    sample_format = "float" if sample_format == "float" else "pcm"
-    if sample_format == "float":
-        bit_depth = 32
-    else:
-        bit_depth = int(bit_depth)
-        if bit_depth not in (16, 24, 32):
-            bit_depth = 16
-    sampwidth = bit_depth // 8
-    use_dither = (sample_format == "pcm") and bool(use_dither) and (bit_depth < 32)
-    dither_rng = ctypes.c_uint64(
-        (time.time_ns() ^ 0xA0761D6478BD642F) & 0xFFFFFFFFFFFFFFFF or 1
-    )
-
-    tmp_path = None
-    try:
-        offline_limiter = master_limiter.clone_for_offline() if master_limiter is not None else None
-        session_rate = None
-        snapshots = [ch.snapshot() for ch in channel_states]
-        offline_procs = [ch.clone_processors_for_offline() for ch in channel_states]
-        frozen_master_gain = float(master_gain)
-
-        out_real = os.path.realpath(out_path)
-        for idx, snap in enumerate(snapshots):
-            if snap.filepath:
-                if os.path.realpath(snap.filepath) == out_real:
-                    raise ValueError(
-                        "Cannot overwrite a WAV file that is currently loaded in a channel."
-                    )
-                wf = open_wav_read(snap.filepath)
-                wav_handles[idx] = wf
-                fr = wf.getframerate()
-                if fr > 0 and (session_rate is None or fr > session_rate):
-                    session_rate = fr
-
-        if session_rate is None:
-            session_rate = int(default_rate)
-
-        for idx, wf in enumerate(wav_handles):
-            if wf is not None:
-                readers[idx] = StreamingWavReader(wf, session_rate)
-
-        total_frames = 0
-        for wf in wav_handles:
-            if wf is None:
-                continue
-            fr = max(1, wf.getframerate())
-            scaled = int(round(wf.getnframes() * (session_rate / float(fr))))
-            if scaled > total_frames:
-                total_frames = scaled
-
-        tail_indices_init = _audible_tail_indices(snapshots, frozen_master_gain)
-        if tail_indices_init:
-            est_cycle_frames, _est_max_tail = _estimate_effect_tail_frames(
-                tail_indices_init,
-                snapshots,
-                session_rate,
-                tail_step,
-                offline_procs=offline_procs,
-            )
-            total_frames += est_cycle_frames
-        total_frames = max(1, total_frames)
-
-        frames_written = 0
-        last_prog_time = 0.0
-        last_prog_pct = -1
-        tail_frames_remaining = 0
-        silence_cycle_frames = 0
-        consecutive_silent_frames = 0
-        in_tail = False
-        tail_peaks = [0.0, 0.0]
-        frame_bytes = 2 * sampwidth
-        out_fmt_arg = "float32" if sample_format == "float" else "pcm"
-
-        out_dir = os.path.dirname(os.path.abspath(out_path)) or "."
-        os.makedirs(out_dir, exist_ok=True)
-        fd, tmp_path = tempfile.mkstemp(
-            prefix=".minidaw_bounce_", suffix=".tmp.wav", dir=out_dir
-        )
-        os.close(fd)
-
-        cancelled = False
-        fx_pool = (
-            ThreadPoolExecutor(max_workers=4, thread_name_prefix="BounceFX")
-            if (use_c or use_np)
-            else None
-        )
-        try:
-            with open_wav_write(
-                tmp_path, 2, int(session_rate), bit_depth=bit_depth, sample_format=sample_format
-            ) as bounce_wf:
-                while True:
-                    if stop_event is not None and stop_event.is_set():
-                        cancelled = True
-                        break
-                    chunks = [[] for _ in range(len(channel_states))]
-                    any_data = False
-
-                    for idx, rdr in enumerate(readers):
-                        if rdr is None:
-                            continue
-                        mono = rdr.read(chunk_size)
-                        if len(mono) == 0:
-                            continue
-                        any_data = True
-                        chunks[idx] = mono
-
-                    if not any_data:
-                        if not in_tail:
-                            if not tail_indices_init:
-                                break
-                            silence_cycle_frames, tail_frames_remaining = _estimate_effect_tail_frames(
-                                tail_indices_init,
-                                snapshots,
-                                session_rate,
-                                tail_step,
-                                offline_procs=offline_procs,
-                            )
-                            if tail_frames_remaining <= 0:
-                                break
-                            in_tail = True
-                            consecutive_silent_frames = 0
-                        if tail_frames_remaining <= 0:
-                            break
-                        tail_chunk_len = min(tail_step, tail_frames_remaining)
-                        tail_frames_remaining -= tail_chunk_len
-                        if use_c:
-                            zero_chunk = _dsp.alloc_f64(tail_chunk_len)
-                        elif use_np:
-                            zero_chunk = _dsp.alloc_np_f64(tail_chunk_len)
-                        else:
-                            zero_chunk = [0.0] * tail_chunk_len
-                        for idx in tail_indices_init:
-                            chunks[idx] = zero_chunk
-
-                    pcm_bytes = mix_stereo_chunk(
-                        chunks,
-                        snapshots,
-                        session_rate,
-                        offline_processors=offline_procs,
-                        master_gain=frozen_master_gain,
-                        out_master_peaks=tail_peaks if in_tail else None,
-                        fx_executor=fx_pool,
-                        out_bit_depth=bit_depth,
-                        dither_tpdf=use_dither,
-                        dither_rng=dither_rng,
-                        master_limiter=offline_limiter,
-                        out_format=out_fmt_arg,
-                        clamp_float=False,
-                    )
-                    if pcm_bytes:
-                        block_frames = len(pcm_bytes) // frame_bytes
-                        bounce_wf.writeframes(pcm_bytes)
-                        frames_written += block_frames
-
-                        if in_tail:
-                            if max(tail_peaks[0], tail_peaks[1]) < 1.2e-4:
-                                consecutive_silent_frames += block_frames
-                                if consecutive_silent_frames >= silence_cycle_frames:
-                                    break
-                            else:
-                                consecutive_silent_frames = 0
-
-                        if on_progress is not None:
-                            now = time.monotonic()
-                            frac = min(0.99, frames_written / float(total_frames))
-                            pct = int(frac * 100)
-                            if (pct - last_prog_pct >= 2 or now - last_prog_time >= 0.05) and pct != last_prog_pct:
-                                last_prog_pct = pct
-                                last_prog_time = now
-                                on_progress(frac, pct)
-        finally:
-            if fx_pool is not None:
-                fx_pool.shutdown(wait=True)
-
-        if cancelled:
-            if tmp_path and os.path.exists(tmp_path):
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
-            return {
-                "cancelled": True,
-                "frames_written": 0,
-                "session_rate": int(session_rate),
-                "bit_depth": bit_depth,
-                "sample_format": sample_format,
-                "use_dither": use_dither,
-            }
-
-        os.replace(tmp_path, out_path)
-        tmp_path = None
-        return {
-            "cancelled": False,
-            "frames_written": frames_written,
-            "session_rate": int(session_rate),
-            "bit_depth": bit_depth,
-            "sample_format": sample_format,
-            "use_dither": use_dither,
-        }
-    except Exception:
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-        raise
-    finally:
-        for wf in wav_handles:
-            if wf is not None:
-                try:
-                    wf.close()
-                except Exception:
-                    pass
-
-
 # Backward-compatible alias
 sanitize_filename = sanitize_filename_stem
 
-
-ChannelSnapshot = namedtuple(
-    "ChannelSnapshot",
-    [
-        "index",
-        "filepath",
-        "volume",
-        "pan",
-        "mute",
-        "solo",
-        "polarity_invert",
-        "rec_armed",
-        "delay_enabled",
-        "tremolo_enabled",
-        "chorus_enabled",
-        "compressor_enabled",
-        "delay",
-        "tremolo",
-        "chorus",
-        "compressor",
-    ],
+# Re-exported headless audio engine components (extracted to engine/)
+from engine import (
+    ChannelSnapshot,
+    ChannelState,
+    RECOVERY_PREFIX,
+    StreamingWavReader,
+    StreamingWavRecorder,
+    _audible_tail_indices,
+    _estimate_delay_tail_frames,
+    _estimate_effect_tail_frames,
+    decode_pcm_to_mono_float,
+    extract_waveform_peaks,
+    find_recoverable_recordings,
+    mix_stereo_chunk,
+    pack_recorded_mono,
+    render_offline_bounce,
+    resample_linear,
 )
-
-
-def _is_pcm_silent(pcm_bytes, threshold=4):
-    """Return True if all 16-bit PCM samples in pcm_bytes have abs(v) < threshold."""
-    if not pcm_bytes:
-        return True
-    if _dsp is not None and _dsp.AVAILABLE:
-        return bool(_dsp.LIB.dsp_is_silent_i16(pcm_bytes, len(pcm_bytes) // 2, int(threshold)))
-    if _dsp is not None and _dsp.USE_NUMPY:
-        np = _dsp.NP
-        arr = np.frombuffer(pcm_bytes[: (len(pcm_bytes) // 2) * 2], dtype="<i2")
-        if arr.size == 0:
-            return True
-        return int(np.max(np.abs(arr.astype(np.int32)))) < int(threshold)
-    check = array.array("h")
-    check.frombytes(pcm_bytes)
-    return max(abs(v) for v in check) < threshold
-
-
-def pack_recorded_mono(raw_bytes, captured_fmt, target_bitdepth=16, target_sample_format="pcm"):
-    """Convert captured mono input bytes ('int16' or 'float32') to target WAV format bytes."""
-    if not raw_bytes:
-        return b""
-    use_np = _dsp is not None and _dsp.USE_NUMPY
-    if target_sample_format == "float":
-        if captured_fmt == "float32":
-            return raw_bytes
-        if use_np:
-            np = _dsp.NP
-            arr = np.frombuffer(raw_bytes[: (len(raw_bytes) // 2) * 2], dtype="<i2").astype(np.float64)
-            return (arr * (1.0 / 32768.0)).astype("<f4").tobytes()
-        src = array.array("h")
-        src.frombytes(raw_bytes[: (len(raw_bytes) // 2) * 2])
-        scale = 1.0 / 32768.0
-        out = array.array("f", (s * scale for s in src))
-        return out.tobytes()
-
-    if target_bitdepth == 24:
-        if captured_fmt == "float32":
-            n = len(raw_bytes) // 4
-            if n == 0:
-                return b""
-            if _dsp is not None and _dsp.AVAILABLE and getattr(_dsp, "HAS_FLOAT_IO", False):
-                src = array.array("f")
-                src.frombytes(raw_bytes[: n * 4])
-                out_u8 = _dsp.alloc_u8(n * 3)
-                _dsp.LIB.dsp_pack_mono_f32_to_i24(_dsp.f32_ptr(src), n, _dsp.u8_ptr(out_u8))
-                return out_u8.tobytes()
-            if use_np:
-                np = _dsp.NP
-                arr = np.frombuffer(raw_bytes[: n * 4], dtype="<f4").astype(np.float64)
-                arr = np.where(np.isfinite(arr), np.clip(arr, -1.0, 1.0), 0.0)
-                q = np.clip(np.rint(arr * 8388608.0), -8388608.0, 8388607.0).astype("<i4")
-                return q.view(np.uint8).reshape(n, 4)[:, :3].tobytes()
-            src = array.array("f")
-            src.frombytes(raw_bytes[: n * 4])
-            out_24 = bytearray(n * 3)
-            off = 0
-            isfinite = math.isfinite
-            for v in src:
-                fv = float(v)
-                if not isfinite(fv):
-                    fv = 0.0
-                elif fv > 1.0:
-                    fv = 1.0
-                elif fv < -1.0:
-                    fv = -1.0
-                q = int(round(fv * 8388608.0))
-                if q > 8388607:
-                    q = 8388607
-                elif q < -8388608:
-                    q = -8388608
-                u = q & 0xFFFFFF
-                out_24[off] = u & 0xFF
-                out_24[off + 1] = (u >> 8) & 0xFF
-                out_24[off + 2] = (u >> 16) & 0xFF
-                off += 3
-            return bytes(out_24)
-        n = len(raw_bytes) // 2
-        if use_np:
-            np = _dsp.NP
-            b = np.frombuffer(raw_bytes[: n * 2], dtype=np.uint8).reshape(n, 2)
-            out_np = np.zeros((n, 3), dtype=np.uint8)
-            out_np[:, 1:3] = b
-            return out_np.tobytes()
-        out_24 = bytearray(n * 3)
-        for i in range(n):
-            out_24[i * 3] = 0
-            out_24[i * 3 + 1] = raw_bytes[i * 2]
-            out_24[i * 3 + 2] = raw_bytes[i * 2 + 1]
-        return bytes(out_24)
-
-    if captured_fmt == "int16":
-        return raw_bytes
-    n = len(raw_bytes) // 4
-    if use_np:
-        np = _dsp.NP
-        arr = np.frombuffer(raw_bytes[: n * 4], dtype="<f4").astype(np.float64)
-        arr = np.where(np.isfinite(arr), np.clip(arr, -1.0, 1.0), 0.0)
-        q = np.clip(np.rint(arr * 32768.0), -32768.0, 32767.0).astype("<i2")
-        return q.tobytes()
-    src = array.array("f")
-    src.frombytes(raw_bytes[: n * 4])
-    out16 = array.array("h", [0] * n)
-    isfinite = math.isfinite
-    for i, v in enumerate(src):
-        fv = float(v)
-        if not isfinite(fv):
-            fv = 0.0
-        elif fv > 1.0:
-            fv = 1.0
-        elif fv < -1.0:
-            fv = -1.0
-        q = int(round(fv * 32768.0))
-        if q > 32767:
-            q = 32767
-        elif q < -32768:
-            q = -32768
-        out16[i] = q
-    return out16.tobytes()
-
-
-def decode_pcm_to_mono_float(raw_bytes, sampwidth, nchannels, sample_format="pcm"):
-    """Decode WAV bytes (8/16/24/32-bit integer PCM or 32/64-bit IEEE float) to mono float64."""
-    use_np = _dsp is not None and _dsp.USE_NUMPY
-    if not raw_bytes:
-        return _dsp.NP.empty(0, dtype=_dsp.NP.float64) if use_np else []
-
-    if sample_format == "float":
-        if sampwidth not in (4, 8) or nchannels <= 0:
-            raise ValueError(f"Unsupported IEEE Float WAV sample width: {sampwidth} bytes")
-        frame_bytes = sampwidth * nchannels
-        n_frames = len(raw_bytes) // frame_bytes
-        if n_frames == 0:
-            return _dsp.NP.empty(0, dtype=_dsp.NP.float64) if use_np else []
-        if _dsp is not None and _dsp.AVAILABLE and getattr(_dsp, "HAS_FLOAT_IO", False):
-            out = _dsp.alloc_f64(n_frames)
-            if sampwidth == 4:
-                _dsp.LIB.dsp_decode_f32_to_mono_f64(
-                    raw_bytes, len(raw_bytes), nchannels, _dsp.f64_ptr(out)
-                )
-            else:
-                _dsp.LIB.dsp_decode_f64_to_mono_f64(
-                    raw_bytes, len(raw_bytes), nchannels, _dsp.f64_ptr(out)
-                )
-            return out
-
-        if use_np:
-            np = _dsp.NP
-            usable = n_frames * frame_bytes
-            dtype = "<f4" if sampwidth == 4 else "<f8"
-            arr = np.frombuffer(memoryview(raw_bytes)[:usable], dtype=dtype).astype(np.float64)
-            arr = np.where(np.isfinite(arr), arr, 0.0)
-            if nchannels == 1:
-                return arr
-            return arr.reshape(n_frames, nchannels).mean(axis=1)
-
-        usable = n_frames * frame_bytes
-        arr = array.array("f" if sampwidth == 4 else "d")
-        arr.frombytes(raw_bytes[:usable])
-        isfinite = math.isfinite
-        if nchannels == 1:
-            return [float(v) if isfinite(v) else 0.0 for v in arr]
-        inv_ch = 1.0 / float(nchannels)
-        if nchannels == 2:
-            out = [0.0] * n_frames
-            for f in range(n_frames):
-                v0 = float(arr[f * 2])
-                v1 = float(arr[f * 2 + 1])
-                out[f] = ((v0 if isfinite(v0) else 0.0) + (v1 if isfinite(v1) else 0.0)) * 0.5
-            return out
-        out = [0.0] * n_frames
-        for f in range(n_frames):
-            base = f * nchannels
-            total = 0.0
-            for c in range(nchannels):
-                v = float(arr[base + c])
-                if isfinite(v):
-                    total += v
-            out[f] = total * inv_ch
-        return out
-
-    if _dsp is not None and _dsp.AVAILABLE and sampwidth in (1, 2, 3, 4) and nchannels > 0:
-        frame_bytes = sampwidth * nchannels
-        n_frames = len(raw_bytes) // frame_bytes
-        if n_frames == 0:
-            return []
-        out = _dsp.alloc_f64(n_frames)
-        _dsp.LIB.dsp_decode_pcm_to_mono_f64(
-            raw_bytes, len(raw_bytes), sampwidth, nchannels, _dsp.f64_ptr(out)
-        )
-        return out
-
-    if use_np and sampwidth in (1, 2, 3, 4) and nchannels > 0:
-        np = _dsp.NP
-        frame_bytes = sampwidth * nchannels
-        n_frames = len(raw_bytes) // frame_bytes
-        if n_frames == 0:
-            return np.empty(0, dtype=np.float64)
-        used = n_frames * frame_bytes
-        buf = memoryview(raw_bytes)[:used]
-        if sampwidth == 2:
-            pcm = np.frombuffer(buf, dtype="<i2").astype(np.float64)
-            scale = 1.0 / 32768.0
-        elif sampwidth == 1:
-            pcm = np.frombuffer(buf, dtype=np.uint8).astype(np.float64) - 128.0
-            scale = 1.0 / 128.0
-        elif sampwidth == 4:
-            pcm = np.frombuffer(buf, dtype="<i4").astype(np.float64)
-            scale = 1.0 / 2147483648.0
-        else:
-            b = np.frombuffer(buf, dtype=np.uint8).reshape(n_frames * nchannels, 3)
-            vals = (
-                b[:, 0].astype(np.int32)
-                | (b[:, 1].astype(np.int32) << 8)
-                | (b[:, 2].astype(np.int32) << 16)
-            )
-            vals = np.where(vals & 0x800000, vals - 0x1000000, vals)
-            pcm = vals.astype(np.float64)
-            scale = 1.0 / 8388608.0
-        if nchannels == 1:
-            return pcm * scale
-        return pcm.reshape(n_frames, nchannels).mean(axis=1) * scale
-
-    if sampwidth == 2:
-        usable = (len(raw_bytes) // (2 * nchannels)) * (2 * nchannels)
-        if usable == 0:
-            return []
-        pcm = array.array("h")
-        pcm.frombytes(raw_bytes[:usable])
-        scale = 1.0 / 32768.0
-        if nchannels == 1:
-            return [s * scale for s in pcm]
-        inv_ch = scale / float(nchannels)
-        n_frames = len(pcm) // nchannels
-        if nchannels == 2:
-            return [(pcm[i] + pcm[i + 1]) * inv_ch for i in range(0, n_frames * 2, 2)]
-        out = [0.0] * n_frames
-        for f in range(n_frames):
-            base = f * nchannels
-            total = 0
-            for c in range(nchannels):
-                total += pcm[base + c]
-            out[f] = total * inv_ch
-        return out
-
-    if sampwidth == 1:
-        # 8-bit WAV is unsigned [0..255]
-        scale = 1.0 / 128.0
-        if nchannels == 1:
-            return [(b - 128) * scale for b in raw_bytes]
-        inv_ch = scale / float(nchannels)
-        n_frames = len(raw_bytes) // nchannels
-        out = [0.0] * n_frames
-        for f in range(n_frames):
-            base = f * nchannels
-            total = 0
-            for c in range(nchannels):
-                total += raw_bytes[base + c] - 128
-            out[f] = total * inv_ch
-        return out
-
-    if sampwidth == 3:
-        # 24-bit signed little-endian PCM
-        scale = 1.0 / 8388608.0
-        frame_bytes = 3 * nchannels
-        n_frames = len(raw_bytes) // frame_bytes
-        inv_ch = scale / float(nchannels)
-        out = [0.0] * n_frames
-        for f in range(n_frames):
-            total = 0
-            base = f * frame_bytes
-            for c in range(nchannels):
-                off = base + c * 3
-                val = raw_bytes[off] | (raw_bytes[off + 1] << 8) | (raw_bytes[off + 2] << 16)
-                if val & 0x800000:
-                    val -= 0x1000000
-                total += val
-            out[f] = total * inv_ch
-        return out
-
-    if sampwidth == 4:
-        usable = (len(raw_bytes) // (4 * nchannels)) * (4 * nchannels)
-        if usable == 0:
-            return []
-        pcm = array.array("i")
-        pcm.frombytes(raw_bytes[:usable])
-        scale = 1.0 / 2147483648.0
-        if nchannels == 1:
-            return [s * scale for s in pcm]
-        inv_ch = scale / float(nchannels)
-        n_frames = len(pcm) // nchannels
-        out = [0.0] * n_frames
-        for f in range(n_frames):
-            base = f * nchannels
-            total = 0
-            for c in range(nchannels):
-                total += pcm[base + c]
-            out[f] = total * inv_ch
-        return out
-
-    raise ValueError(f"Unsupported WAV sample width: {sampwidth} bytes")
-
-
-def resample_linear(samples, target_len):
-    """Linearly resample a list of floats to target_len frames."""
-    src_len = len(samples)
-    if src_len == 0 or target_len <= 0:
-        return []
-    if src_len == target_len:
-        return samples
-    if src_len == 1:
-        return [samples[0]] * target_len
-
-    ratio = (src_len - 1) / float(max(1, target_len - 1))
-    out = [0.0] * target_len
-    last = src_len - 1
-    for i in range(target_len):
-        pos = i * ratio
-        idx = int(pos)
-        if idx >= last:
-            out[i] = samples[last]
-        else:
-            frac = pos - idx
-            out[i] = samples[idx] * (1.0 - frac) + samples[idx + 1] * frac
-    return out
-
-
-class StreamingWavReader:
-    """Phase-accurate streaming WAV reader with continuous linear resampling."""
-
-    def __init__(self, wf, dst_rate):
-        self.wf = wf
-        self.nch = wf.getnchannels()
-        self.sw = wf.getsampwidth()
-        self.sample_format = wf.getsampleformat() if hasattr(wf, "getsampleformat") else "pcm"
-        self.src_rate = max(1, wf.getframerate())
-        self.dst_rate = max(1, int(dst_rate))
-        self.step = self.src_rate / float(self.dst_rate)
-        self._use_c = _dsp is not None and _dsp.AVAILABLE
-        self._use_np = (not self._use_c) and (_dsp is not None and _dsp.USE_NUMPY)
-        if self._use_c:
-            self._buf = array.array("d")
-        elif self._use_np:
-            self._buf = _dsp.NP.empty(0, dtype=_dsp.NP.float64)
-        else:
-            self._buf = []
-        self._pos = 0.0
-        self._eof = False
-
-    def read(self, out_frames):
-        """Read and resample up to out_frames mono floats at dst_rate with zero drift."""
-        if out_frames <= 0:
-            return _dsp.NP.empty(0, dtype=_dsp.NP.float64) if self._use_np else []
-        if self.src_rate == self.dst_rate:
-            raw = self.wf.readframes(out_frames)
-            if not raw:
-                return _dsp.NP.empty(0, dtype=_dsp.NP.float64) if self._use_np else []
-            return decode_pcm_to_mono_float(raw, self.sw, self.nch, self.sample_format)
-
-        needed = int(math.floor(self._pos + (out_frames - 1) * self.step)) + 2
-        if self._use_np:
-            np = _dsp.NP
-            chunks = [self._buf] if self._buf.size > 0 else []
-            cur_len = int(self._buf.size)
-            while not self._eof and cur_len < needed:
-                to_read = max(256, needed - cur_len)
-                raw = self.wf.readframes(to_read)
-                if not raw:
-                    self._eof = True
-                    break
-                dec = decode_pcm_to_mono_float(raw, self.sw, self.nch, self.sample_format)
-                if len(dec) > 0:
-                    chunks.append(dec)
-                    cur_len += len(dec)
-            if not chunks:
-                self._buf = np.empty(0, dtype=np.float64)
-                return np.empty(0, dtype=np.float64)
-            buf = chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
-            avail = int(buf.size)
-            if avail == 0:
-                self._buf = buf
-                return np.empty(0, dtype=np.float64)
-
-            if self._pos >= avail:
-                count = 0
-            else:
-                max_steps = int(math.floor((avail - 1e-12 - self._pos) / self.step)) + 1
-                count = min(out_frames, max(0, max_steps))
-            if count <= 0:
-                self._buf = buf
-                return np.empty(0, dtype=np.float64)
-
-            positions = self._pos + np.arange(count, dtype=np.float64) * self.step
-            i0 = positions.astype(np.intp)
-            valid = i0 < avail
-            if not np.all(valid):
-                positions = positions[valid]
-                i0 = i0[valid]
-                count = int(i0.size)
-            if count == 0:
-                self._buf = buf
-                return np.empty(0, dtype=np.float64)
-
-            frac = positions - i0
-            i1 = np.minimum(i0 + 1, avail - 1)
-            out = buf[i0] * (1.0 - frac) + buf[i1] * frac
-            pos = self._pos + count * self.step
-
-            drop = int(pos)
-            if drop > 0:
-                if drop >= avail:
-                    self._buf = np.empty(0, dtype=np.float64)
-                    self._pos = 0.0 if self._eof else (pos - avail)
-                else:
-                    self._buf = buf[drop:].copy()
-                    self._pos = pos - drop
-            else:
-                self._buf = buf
-                self._pos = pos
-            return out
-
-        while not self._eof and len(self._buf) < needed:
-            to_read = max(256, needed - len(self._buf))
-            raw = self.wf.readframes(to_read)
-            if not raw:
-                self._eof = True
-                break
-            self._buf.extend(decode_pcm_to_mono_float(raw, self.sw, self.nch, self.sample_format))
-
-        buf = self._buf
-        avail = len(buf)
-        if avail == 0:
-            return []
-
-        if self._use_c:
-            out = _dsp.alloc_f64(out_frames)
-            out_pos = ctypes.c_double(self._pos)
-            produced = _dsp.LIB.dsp_resample_linear_f64(
-                _dsp.f64_ptr(buf),
-                avail,
-                self._pos,
-                self.step,
-                out_frames,
-                _dsp.f64_ptr(out),
-                ctypes.byref(out_pos),
-            )
-            pos = out_pos.value
-            if produced < out_frames:
-                out = out[:produced]
-        else:
-            pos = self._pos
-            step = self.step
-            out = []
-            append = out.append
-            last = avail - 1
-
-            for _ in range(out_frames):
-                i0 = int(pos)
-                if i0 >= avail:
-                    break
-                if i0 < last:
-                    frac = pos - i0
-                    append(buf[i0] * (1.0 - frac) + buf[i0 + 1] * frac)
-                else:
-                    append(buf[last])
-                pos += step
-
-        drop = int(pos)
-        if drop > 0:
-            if drop >= avail:
-                self._buf = array.array("d") if self._use_c else []
-                self._pos = 0.0 if self._eof else (pos - avail)
-            else:
-                del self._buf[:drop]
-                self._pos = pos - drop
-        else:
-            self._pos = pos
-        return out
-
-    def seek(self, target_sec):
-        """Seek to target_sec preserving fractional sample alignment."""
-        exact_frame = max(0.0, float(target_sec) * self.src_rate)
-        nframes = self.wf.getnframes()
-        if self._use_c:
-            empty = array.array("d")
-        elif self._use_np:
-            empty = _dsp.NP.empty(0, dtype=_dsp.NP.float64)
-        else:
-            empty = []
-        if exact_frame >= nframes:
-            self.wf.setpos(nframes)
-            self._buf = empty
-            self._pos = 0.0
-            self._eof = True
-        else:
-            base_frame = int(math.floor(exact_frame))
-            self.wf.setpos(base_frame)
-            self._buf = empty
-            self._pos = exact_frame - base_frame
-            self._eof = False
-
-    def close(self):
-        self.wf.close()
-
-
-def extract_waveform_peaks(filepath, num_bins=2400, start_sec=None, end_sec=None):
-    """
-    Fast stdlib WAV envelope extractor for pro DAW waveform display.
-    Supports both full-file overview extraction and high-resolution zoomed window extraction.
-    Returns (bins_list, duration_sec) where each bin is (min_val, max_val, rms_val) in [-1.0, 1.0].
-    """
-    with open_wav_read(filepath) as wf:
-        nch = wf.getnchannels()
-        sw = wf.getsampwidth()
-        sfmt = wf.getsampleformat()
-        fr = max(1, wf.getframerate())
-        nframes = wf.getnframes()
-        duration_sec = nframes / float(fr)
-        if nframes <= 0:
-            return [], 0.0
-
-        if start_sec is None:
-            win_start_f = 0
-        else:
-            win_start_f = max(0, min(nframes - 1, int(math.floor(float(start_sec) * fr))))
-
-        if end_sec is None:
-            win_end_f = nframes
-        else:
-            win_end_f = max(win_start_f + 1, min(nframes, int(math.ceil(float(end_sec) * fr))))
-
-        span_frames = win_end_f - win_start_f
-        if span_frames <= 0:
-            return [], duration_sec
-
-        bins = min(int(num_bins), span_frames)
-        frames_per_bin = span_frames / float(bins)
-        # Read every sample when zoomed in; cap per-bin read for fast full-file overview
-        sample_cap = 256 if start_sec is None else 512
-        envelope = [(0.0, 0.0, 0.0)] * bins
-
-        use_np = _dsp is not None and _dsp.USE_NUMPY
-        if frames_per_bin <= sample_cap:
-            # Contiguous read: seek once and decode chunks sequentially (very fast when zoomed in!)
-            wf.setpos(win_start_f)
-            prev_f = win_start_f
-            for b in range(bins):
-                end_f = win_start_f + int((b + 1) * frames_per_bin)
-                count = max(1, end_f - prev_f)
-                prev_f += count
-                raw = wf.readframes(count)
-                if not raw:
-                    break
-                mono = decode_pcm_to_mono_float(raw, sw, nch, sfmt)
-                if len(mono) > 0:
-                    if use_np and isinstance(mono, _dsp.NP.ndarray):
-                        np = _dsp.NP
-                        lo = min(0.0, float(np.min(mono)))
-                        hi = max(0.0, float(np.max(mono)))
-                        rms = math.sqrt(float(np.dot(mono, mono)) / float(mono.size))
-                    else:
-                        lo = 0.0
-                        hi = 0.0
-                        sum_sq = 0.0
-                        for s in mono:
-                            if s < lo:
-                                lo = s
-                            if s > hi:
-                                hi = s
-                            sum_sq += s * s
-                        rms = math.sqrt(sum_sq / float(len(mono)))
-                    envelope[b] = (max(-1.0, lo), min(1.0, hi), min(1.0, rms))
-        else:
-            for b in range(bins):
-                start_f = win_start_f + int(b * frames_per_bin)
-                end_f = win_start_f + int((b + 1) * frames_per_bin)
-                count = max(1, min(sample_cap, end_f - start_f))
-                wf.setpos(start_f)
-                raw = wf.readframes(count)
-                if not raw:
-                    break
-                mono = decode_pcm_to_mono_float(raw, sw, nch, sfmt)
-                if len(mono) > 0:
-                    if use_np and isinstance(mono, _dsp.NP.ndarray):
-                        np = _dsp.NP
-                        lo = min(0.0, float(np.min(mono)))
-                        hi = max(0.0, float(np.max(mono)))
-                        rms = math.sqrt(float(np.dot(mono, mono)) / float(mono.size))
-                    else:
-                        lo = 0.0
-                        hi = 0.0
-                        sum_sq = 0.0
-                        for s in mono:
-                            if s < lo:
-                                lo = s
-                            if s > hi:
-                                hi = s
-                            sum_sq += s * s
-                        rms = math.sqrt(sum_sq / float(len(mono)))
-                    envelope[b] = (max(-1.0, lo), min(1.0, hi), min(1.0, rms))
-
-        return envelope, duration_sec
-
-
-def mix_stereo_chunk(
-    channel_chunks,
-    snapshots,
-    sample_rate,
-    offline_processors=None,
-    out_levels=None,
-    master_gain=1.0,
-    out_master_levels=None,
-    out_peaks=None,
-    out_master_peaks=None,
-    fx_executor=None,
-    out_bit_depth=16,
-    dither_tpdf=False,
-    dither_rng=None,
-    master_limiter=None,
-    out_format="pcm",
-    clamp_float=True,
-):
-    """
-    Process per-channel mono float chunks through enabled effects, polarity inversion,
-    mute/solo logic, volume faders, constant-power stereo panning, master gain, and sum
-    to 16-bit stereo PCM bytes.
-    """
-    if out_levels is not None:
-        for i in range(len(out_levels)):
-            out_levels[i] = 0.0
-    if out_peaks is not None:
-        for i in range(len(out_peaks)):
-            out_peaks[i] = 0.0
-    if out_master_levels is not None:
-        for i in range(len(out_master_levels)):
-            out_master_levels[i] = 0.0
-    if out_master_peaks is not None:
-        for i in range(len(out_master_peaks)):
-            out_master_peaks[i] = 0.0
-
-    max_len = 0
-    for chunk in channel_chunks:
-        if len(chunk) > max_len:
-            max_len = len(chunk)
-
-    if max_len == 0:
-        return b""
-
-    any_solo = any(snap.solo for snap in snapshots)
-    use_c = _dsp is not None and _dsp.AVAILABLE
-    use_np = (not use_c) and (_dsp is not None and _dsp.USE_NUMPY)
-    if use_c:
-        master_left = _dsp.alloc_f64(max_len)
-        master_right = _dsp.alloc_f64(max_len)
-        ml_ptr = _dsp.f64_ptr(master_left)
-        mr_ptr = _dsp.f64_ptr(master_right)
-    elif use_np:
-        np = _dsp.NP
-        master_left = np.zeros(max_len, dtype=np.float64)
-        master_right = np.zeros(max_len, dtype=np.float64)
-    else:
-        master_left = [0.0] * max_len
-        master_right = [0.0] * max_len
-    half_pi = math.pi * 0.5
-    sqrt2 = 1.4142135623730951
-    inv_len = 1.0 / float(max_len)
-
-    def _process_channel_fx(i, snap, samples):
-        if offline_processors is not None:
-            comp_proc, chorus_proc, trem_proc, delay_proc = offline_processors[i]
-        else:
-            comp_proc = snap.compressor
-            chorus_proc = snap.chorus
-            trem_proc = snap.tremolo
-            delay_proc = snap.delay
-
-        # Signal chain: Compressor -> Chorus -> Tremolo -> Delay
-        if snap.compressor_enabled:
-            samples = comp_proc.process(samples, sample_rate)
-        if snap.chorus_enabled:
-            samples = chorus_proc.process(samples, sample_rate)
-        if snap.tremolo_enabled:
-            samples = trem_proc.process(samples, sample_rate)
-        if snap.delay_enabled:
-            samples = delay_proc.process(samples, sample_rate)
-        return samples
-
-    prepared = []
-    for i, snap in enumerate(snapshots):
-        chunk = channel_chunks[i]
-        if len(chunk) == 0:
-            if snap.filepath and (snap.delay_enabled or snap.chorus_enabled):
-                if use_c:
-                    samples = _dsp.alloc_f64(max_len)
-                elif use_np:
-                    samples = np.zeros(max_len, dtype=np.float64)
-                else:
-                    samples = [0.0] * max_len
-            else:
-                continue
-        elif len(chunk) < max_len:
-            pad_len = max_len - len(chunk)
-            if use_c:
-                samples = _dsp.as_f64_array(chunk) + _dsp.alloc_f64(pad_len)
-            elif use_np:
-                samples = np.concatenate((np.asarray(chunk, dtype=np.float64), np.zeros(pad_len, dtype=np.float64)))
-            else:
-                samples = list(chunk) + [0.0] * pad_len
-        else:
-            samples = chunk
-        prepared.append((i, snap, samples))
-
-    has_parallel_fx = (
-        fx_executor is not None
-        and (use_c or use_np)
-        and sum(
-            1
-            for _, s, _ in prepared
-            if s.compressor_enabled or s.chorus_enabled or s.tremolo_enabled or s.delay_enabled
-        )
-        >= 2
-    )
-    if has_parallel_fx:
-        futures = [
-            (i, snap, fx_executor.submit(_process_channel_fx, i, snap, samples))
-            for i, snap, samples in prepared
-        ]
-        processed = [(i, snap, fut.result()) for i, snap, fut in futures]
-    else:
-        processed = [
-            (i, snap, _process_channel_fx(i, snap, samples))
-            for i, snap, samples in prepared
-        ]
-
-    for i, snap, samples in processed:
-        is_audible = (not snap.mute) and (not any_solo or snap.solo)
-        if not is_audible or snap.volume <= 0.0:
-            continue
-
-        gain = -snap.volume if snap.polarity_invert else snap.volume
-        abs_gain = abs(gain)
-
-        angle = snap.pan * half_pi
-        l_gain = gain * math.cos(angle)
-        r_gain = gain * math.sin(angle)
-
-        want_vu = out_levels is not None and i < len(out_levels)
-        want_pk = out_peaks is not None and i < len(out_peaks)
-
-        if use_c:
-            s_arr = _dsp.as_f64_array(samples)
-            if want_vu or want_pk:
-                vu_c = ctypes.c_double(0.0)
-                pk_c = ctypes.c_double(0.0)
-                _dsp.LIB.dsp_mix_channel_accum(
-                    _dsp.f64_ptr(s_arr),
-                    max_len,
-                    l_gain,
-                    r_gain,
-                    abs_gain,
-                    ml_ptr,
-                    mr_ptr,
-                    1,
-                    ctypes.byref(vu_c),
-                    ctypes.byref(pk_c),
-                )
-                if want_vu:
-                    out_levels[i] = vu_c.value
-                if want_pk:
-                    out_peaks[i] = pk_c.value
-            else:
-                _dsp.LIB.dsp_mix_channel_accum(
-                    _dsp.f64_ptr(s_arr),
-                    max_len,
-                    l_gain,
-                    r_gain,
-                    abs_gain,
-                    ml_ptr,
-                    mr_ptr,
-                    0,
-                    None,
-                    None,
-                )
-        elif use_np:
-            s_np = np.asarray(samples, dtype=np.float64)
-            master_left += s_np * l_gain
-            master_right += s_np * r_gain
-            if want_vu:
-                out_levels[i] = math.sqrt(float(np.dot(s_np, s_np)) * inv_len) * sqrt2 * abs_gain
-            if want_pk:
-                out_peaks[i] = float(np.max(np.abs(s_np))) * abs_gain
-        elif want_vu or want_pk:
-            sum_sq = 0.0
-            ch_peak = 0.0
-            for j in range(max_len):
-                s = samples[j]
-                sum_sq += s * s
-                a = s if s >= 0.0 else -s
-                if a > ch_peak:
-                    ch_peak = a
-                master_left[j] += s * l_gain
-                master_right[j] += s * r_gain
-            if want_vu:
-                out_levels[i] = math.sqrt(sum_sq * inv_len) * sqrt2 * abs_gain
-            if want_pk:
-                out_peaks[i] = ch_peak * abs_gain
-        else:
-            for j in range(max_len):
-                s = samples[j]
-                master_left[j] += s * l_gain
-                master_right[j] += s * r_gain
-
-    m_gain = float(master_gain)
-    if master_limiter is not None:
-        master_limiter.process_stereo_inplace(
-            master_left, master_right, max_len, sample_rate, pre_gain=m_gain
-        )
-        pack_gain = 1.0
-    else:
-        pack_gain = m_gain
-
-    want_m_vu = out_master_levels is not None and len(out_master_levels) >= 2
-    want_m_pk = out_master_peaks is not None and len(out_master_peaks) >= 2
-
-    if out_format == "float32":
-        clamp_flag = 1 if clamp_float else 0
-        if use_c and getattr(_dsp, "HAS_FLOAT_IO", False):
-            out_f32 = _dsp.alloc_f32(max_len * 2)
-            if want_m_vu or want_m_pk:
-                vl_c = ctypes.c_double(0.0)
-                vr_c = ctypes.c_double(0.0)
-                pl_c = ctypes.c_double(0.0)
-                pr_c = ctypes.c_double(0.0)
-                _dsp.LIB.dsp_master_pack_f32(
-                    ml_ptr,
-                    mr_ptr,
-                    max_len,
-                    pack_gain,
-                    clamp_flag,
-                    _dsp.f32_ptr(out_f32),
-                    1,
-                    ctypes.byref(vl_c),
-                    ctypes.byref(vr_c),
-                    ctypes.byref(pl_c),
-                    ctypes.byref(pr_c),
-                )
-                if want_m_vu:
-                    out_master_levels[0] = vl_c.value
-                    out_master_levels[1] = vr_c.value
-                if want_m_pk:
-                    out_master_peaks[0] = pl_c.value
-                    out_master_peaks[1] = pr_c.value
-            else:
-                _dsp.LIB.dsp_master_pack_f32(
-                    ml_ptr,
-                    mr_ptr,
-                    max_len,
-                    pack_gain,
-                    clamp_flag,
-                    _dsp.f32_ptr(out_f32),
-                    0,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-            return out_f32.tobytes()
-
-        if use_np:
-            lv = master_left * pack_gain
-            rv = master_right * pack_gain
-            lv = np.where(np.isfinite(lv), lv, 0.0)
-            rv = np.where(np.isfinite(rv), rv, 0.0)
-            if want_m_vu:
-                out_master_levels[0] = math.sqrt(float(np.dot(lv, lv)) * inv_len) * sqrt2
-                out_master_levels[1] = math.sqrt(float(np.dot(rv, rv)) * inv_len) * sqrt2
-            if want_m_pk:
-                out_master_peaks[0] = float(np.max(np.abs(lv)))
-                out_master_peaks[1] = float(np.max(np.abs(rv)))
-            if clamp_flag:
-                lv = np.clip(lv, -1.0, 1.0)
-                rv = np.clip(rv, -1.0, 1.0)
-            out_f32 = np.empty(max_len * 2, dtype="<f4")
-            out_f32[0::2] = lv
-            out_f32[1::2] = rv
-            return out_f32.tobytes()
-
-        stereo_f32 = array.array("f", [0.0] * (max_len * 2))
-        l_sq = 0.0
-        r_sq = 0.0
-        l_pk = 0.0
-        r_pk = 0.0
-        isfinite = math.isfinite
-        for j in range(max_len):
-            lv = master_left[j] * pack_gain
-            rv = master_right[j] * pack_gain
-            if not isfinite(lv):
-                lv = 0.0
-            if not isfinite(rv):
-                rv = 0.0
-            if want_m_vu or want_m_pk:
-                l_sq += lv * lv
-                r_sq += rv * rv
-                al = lv if lv >= 0.0 else -lv
-                ar = rv if rv >= 0.0 else -rv
-                if al > l_pk:
-                    l_pk = al
-                if ar > r_pk:
-                    r_pk = ar
-            if clamp_flag:
-                if lv > 1.0:
-                    lv = 1.0
-                elif lv < -1.0:
-                    lv = -1.0
-                if rv > 1.0:
-                    rv = 1.0
-                elif rv < -1.0:
-                    rv = -1.0
-            stereo_f32[j * 2] = lv
-            stereo_f32[j * 2 + 1] = rv
-        if want_m_vu:
-            out_master_levels[0] = math.sqrt(l_sq * inv_len) * sqrt2
-            out_master_levels[1] = math.sqrt(r_sq * inv_len) * sqrt2
-        if want_m_pk:
-            out_master_peaks[0] = l_pk
-            out_master_peaks[1] = r_pk
-        return stereo_f32.tobytes()
-
-    bit_depth = int(out_bit_depth) if int(out_bit_depth) in (16, 24, 32) else 16
-    use_dither = bool(dither_tpdf) and (bit_depth < 32)
-    sampwidth = bit_depth // 8
-
-    if use_c:
-        out_u8 = _dsp.alloc_u8(max_len * 2 * sampwidth)
-        rng_ptr = ctypes.byref(dither_rng) if (use_dither and dither_rng is not None) else None
-        if want_m_vu or want_m_pk:
-            vl_c = ctypes.c_double(0.0)
-            vr_c = ctypes.c_double(0.0)
-            pl_c = ctypes.c_double(0.0)
-            pr_c = ctypes.c_double(0.0)
-            _dsp.LIB.dsp_master_pack_pcm(
-                ml_ptr,
-                mr_ptr,
-                max_len,
-                pack_gain,
-                bit_depth,
-                1 if use_dither else 0,
-                rng_ptr,
-                _dsp.u8_ptr(out_u8),
-                1,
-                ctypes.byref(vl_c),
-                ctypes.byref(vr_c),
-                ctypes.byref(pl_c),
-                ctypes.byref(pr_c),
-            )
-            if want_m_vu:
-                out_master_levels[0] = vl_c.value
-                out_master_levels[1] = vr_c.value
-            if want_m_pk:
-                out_master_peaks[0] = pl_c.value
-                out_master_peaks[1] = pr_c.value
-        else:
-            _dsp.LIB.dsp_master_pack_pcm(
-                ml_ptr,
-                mr_ptr,
-                max_len,
-                pack_gain,
-                bit_depth,
-                1 if use_dither else 0,
-                rng_ptr,
-                _dsp.u8_ptr(out_u8),
-                0,
-                None,
-                None,
-                None,
-                None,
-            )
-        return out_u8.tobytes()
-
-    if use_np:
-        if bit_depth == 24:
-            scale, q_min, q_max = 8388608.0, -8388608.0, 8388607.0
-        elif bit_depth == 32:
-            scale, q_min, q_max = 2147483648.0, -2147483648.0, 2147483647.0
-        else:
-            scale, q_min, q_max = 32768.0, -32768.0, 32767.0
-
-        lv = master_left * pack_gain
-        rv = master_right * pack_gain
-        lv = np.where(np.isfinite(lv), lv, 0.0)
-        rv = np.where(np.isfinite(rv), rv, 0.0)
-        if want_m_vu:
-            out_master_levels[0] = math.sqrt(float(np.dot(lv, lv)) * inv_len) * sqrt2
-            out_master_levels[1] = math.sqrt(float(np.dot(rv, rv)) * inv_len) * sqrt2
-        if want_m_pk:
-            out_master_peaks[0] = float(np.max(np.abs(lv)))
-            out_master_peaks[1] = float(np.max(np.abs(rv)))
-
-        sl = np.clip(lv, -1.0, 1.0) * scale
-        sr = np.clip(rv, -1.0, 1.0) * scale
-        if use_dither:
-            if dither_rng is not None:
-                seed = int(dither_rng.value) & 0xFFFFFFFFFFFFFFFF
-                rng = np.random.default_rng(seed)
-                dither_rng.value = int(rng.integers(1, (1 << 63) - 1))
-            else:
-                rng = np.random.default_rng()
-            sl = sl + (rng.random(max_len) - rng.random(max_len))
-            sr = sr + (rng.random(max_len) - rng.random(max_len))
-
-        ql = np.clip(np.rint(sl), q_min, q_max)
-        qr = np.clip(np.rint(sr), q_min, q_max)
-
-        if bit_depth == 16:
-            out16 = np.empty(max_len * 2, dtype="<i2")
-            out16[0::2] = ql.astype(np.int16)
-            out16[1::2] = qr.astype(np.int16)
-            return out16.tobytes()
-        if bit_depth == 32:
-            out32 = np.empty(max_len * 2, dtype="<i4")
-            out32[0::2] = ql.astype(np.int32)
-            out32[1::2] = qr.astype(np.int32)
-            return out32.tobytes()
-        out32 = np.empty(max_len * 2, dtype="<i4")
-        out32[0::2] = ql.astype(np.int32)
-        out32[1::2] = qr.astype(np.int32)
-        return out32.view(np.uint8).reshape(max_len * 2, 4)[:, :3].tobytes()
-
-    if bit_depth == 24:
-        scale, q_min, q_max = 8388608.0, -8388608, 8388607
-        out_24 = bytearray(max_len * 6)
-    elif bit_depth == 32:
-        scale, q_min, q_max = 2147483648.0, -2147483648, 2147483647
-        stereo32 = array.array("i", [0] * (max_len * 2))
-    else:
-        scale, q_min, q_max = 32768.0, -32768, 32767
-        stereo16 = array.array("h", [0] * (max_len * 2))
-
-    rand = random.random
-    l_sq = 0.0
-    r_sq = 0.0
-    l_pk = 0.0
-    r_pk = 0.0
-    off24 = 0
-
-    for j in range(max_len):
-        lv = master_left[j] * pack_gain
-        rv = master_right[j] * pack_gain
-        if not math.isfinite(lv):
-            lv = 0.0
-        if not math.isfinite(rv):
-            rv = 0.0
-        if want_m_vu or want_m_pk:
-            l_sq += lv * lv
-            r_sq += rv * rv
-            al = lv if lv >= 0.0 else -lv
-            ar = rv if rv >= 0.0 else -rv
-            if al > l_pk:
-                l_pk = al
-            if ar > r_pk:
-                r_pk = ar
-        if lv > 1.0:
-            lv = 1.0
-        elif lv < -1.0:
-            lv = -1.0
-        if rv > 1.0:
-            rv = 1.0
-        elif rv < -1.0:
-            rv = -1.0
-
-        sl = lv * scale
-        sr = rv * scale
-        if use_dither:
-            sl += rand() - rand()
-            sr += rand() - rand()
-        ql = int(round(sl))
-        qr = int(round(sr))
-        if ql > q_max:
-            ql = q_max
-        elif ql < q_min:
-            ql = q_min
-        if qr > q_max:
-            qr = q_max
-        elif qr < q_min:
-            qr = q_min
-
-        if bit_depth == 16:
-            stereo16[j * 2] = ql
-            stereo16[j * 2 + 1] = qr
-        elif bit_depth == 24:
-            ul = ql & 0xFFFFFF
-            ur = qr & 0xFFFFFF
-            out_24[off24] = ul & 0xFF
-            out_24[off24 + 1] = (ul >> 8) & 0xFF
-            out_24[off24 + 2] = (ul >> 16) & 0xFF
-            out_24[off24 + 3] = ur & 0xFF
-            out_24[off24 + 4] = (ur >> 8) & 0xFF
-            out_24[off24 + 5] = (ur >> 16) & 0xFF
-            off24 += 6
-        else:
-            stereo32[j * 2] = ql
-            stereo32[j * 2 + 1] = qr
-
-    if want_m_vu:
-        out_master_levels[0] = math.sqrt(l_sq * inv_len) * sqrt2
-        out_master_levels[1] = math.sqrt(r_sq * inv_len) * sqrt2
-    if want_m_pk:
-        out_master_peaks[0] = l_pk
-        out_master_peaks[1] = r_pk
-
-    if bit_depth == 24:
-        return bytes(out_24)
-    if bit_depth == 32:
-        return stereo32.tobytes()
-    return stereo16.tobytes()
-
-
-class ChannelState:
-    """Thread-safe state container for a single mixer channel."""
-
-    def __init__(self, index):
-        self.index = index
-        self._lock = threading.Lock()
-        self._filepath = None
-        self._volume = 1.0  # 0.0 dB unity gain
-        self._pan = 0.5
-        self._mute = False
-        self._solo = False
-        self._polarity_invert = False
-        self._rec_armed = False
-        self._delay_enabled = False
-        self._tremolo_enabled = False
-        self._chorus_enabled = False
-        self._compressor_enabled = False
-
-        # Independent DSP processors per channel
-        self.delay = DelayProcessor()
-        self.tremolo = TremoloProcessor()
-        self.chorus = ChorusProcessor()
-        self.compressor = CompressorProcessor()
-
-    def set_filepath(self, path):
-        with self._lock:
-            self._filepath = path
-
-    def get_filepath(self):
-        with self._lock:
-            return self._filepath
-
-    def set_volume(self, value):
-        with self._lock:
-            self._volume = max(0.0, min(4.0, float(value)))
-
-    def set_volume_db(self, db):
-        self.set_volume(db_to_linear(db))
-
-    def set_pan(self, value):
-        with self._lock:
-            self._pan = max(0.0, min(1.0, float(value)))
-
-    def set_mute(self, enabled):
-        with self._lock:
-            self._mute = bool(enabled)
-
-    def set_solo(self, enabled):
-        with self._lock:
-            self._solo = bool(enabled)
-
-    def set_polarity_invert(self, enabled):
-        with self._lock:
-            self._polarity_invert = bool(enabled)
-
-    def set_rec_armed(self, enabled):
-        with self._lock:
-            self._rec_armed = bool(enabled)
-
-    _VALID_EFFECTS = ("delay", "tremolo", "chorus", "compressor")
-
-    def set_effect_enabled(self, effect_name, enabled):
-        if effect_name not in self._VALID_EFFECTS:
-            raise ValueError(f"Unknown effect: {effect_name!r}")
-        with self._lock:
-            setattr(self, f"_{effect_name}_enabled", bool(enabled))
-
-    def get_processor(self, effect_name):
-        if effect_name not in self._VALID_EFFECTS:
-            raise ValueError(f"Unknown effect: {effect_name!r}")
-        return getattr(self, effect_name)
-
-    def reset_effects(self):
-        self.delay.reset()
-        self.tremolo.reset()
-        self.chorus.reset()
-        self.compressor.reset()
-
-    def clone_processors_for_offline(self):
-        return (
-            self.compressor.clone_for_offline(),
-            self.chorus.clone_for_offline(),
-            self.tremolo.clone_for_offline(),
-            self.delay.clone_for_offline(),
-        )
-
-    def snapshot(self):
-        with self._lock:
-            return ChannelSnapshot(
-                index=self.index,
-                filepath=self._filepath,
-                volume=self._volume,
-                pan=self._pan,
-                mute=self._mute,
-                solo=self._solo,
-                polarity_invert=self._polarity_invert,
-                rec_armed=self._rec_armed,
-                delay_enabled=self._delay_enabled,
-                tremolo_enabled=self._tremolo_enabled,
-                chorus_enabled=self._chorus_enabled,
-                compressor_enabled=self._compressor_enabled,
-                delay=self.delay,
-                tremolo=self.tremolo,
-                chorus=self.chorus,
-                compressor=self.compressor,
-            )
 
 
 class _UiBridge(QObject):
@@ -1940,6 +254,9 @@ class _MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         if not self._close_handled:
+            if self._controller._begin_async_close_if_recording():
+                event.ignore()
+                return
             self._close_handled = True
             self._controller._shutdown_resources()
         super().closeEvent(event)
@@ -2009,6 +326,9 @@ class Window:
         self.recording = False
         self.bouncing = False
         self._closing = False
+        self._awaiting_rec_shutdown = False
+        self._shutdown_poll_timer = None
+        self._shutdown_progress_dlg = None
 
         # Live post-fader VU RMS levels AND true sample peaks (4 channels + stereo master L/R)
         self._meter_lock = threading.Lock()
@@ -2126,6 +446,7 @@ class Window:
 
         if start_mainloop:
             self.root.show()
+            QTimer.singleShot(350, self._check_pending_recoveries)
             if self._owns_app:
                 self._app.exec()
 
@@ -4374,17 +2695,29 @@ class Window:
                     self._set_status(f"Saved: {', '.join(saved_files)}")
 
         except Exception as exc:
+            recovery_path = None
             if recorder is not None:
                 try:
                     recovery_path = recorder.abort()
-                    if recovery_path:
-                        print(f"Preserved temporary recording for recovery: {recovery_path}")
                 except Exception:
-                    pass
+                    recovery_path = getattr(recorder, "recovery_path", None)
                 recorder = None
             print(f"Recording error: {exc}")
-            self._set_status("Recording error")
-            self._ui_call(self._show_error, "Recording Error", f"An error occurred while recording:\n{exc}")
+            if recovery_path and os.path.exists(recovery_path):
+                print(f"Preserved recording for recovery: {recovery_path}")
+                self._set_status("Recording interrupted — audio preserved")
+                self._ui_call(
+                    self._show_recording_recovery_dialog,
+                    recovery_path,
+                    str(exc),
+                )
+            else:
+                self._set_status("Recording error")
+                self._ui_call(
+                    self._show_error,
+                    "Recording Error",
+                    f"An error occurred while recording:\n{exc}",
+                )
         finally:
             if recorder is not None:
                 try:
@@ -4625,12 +2958,129 @@ class Window:
             with self._state_lock:
                 self.bouncing = False
 
-    # ---------- Graceful Shutdown ----------
+    # ---------- Recording Recovery & Graceful Async Shutdown ----------
+
+    def _show_recording_recovery_dialog(self, recovery_path, reason=None, from_startup=False):
+        """Show a user-facing dialog when an interrupted recording has been preserved."""
+        if self._closing or not recovery_path or not os.path.exists(recovery_path):
+            return
+        fname = os.path.basename(recovery_path)
+        folder = os.path.dirname(os.path.abspath(recovery_path))
+        box = QMessageBox(self.root)
+        box.setIcon(QMessageBox.Icon.Warning)
+        if from_startup:
+            box.setWindowTitle("Recovered Recording Found")
+            box.setText("An interrupted recording from a previous session was preserved.")
+            box.setInformativeText(
+                f"File: {fname}\nLocation: {folder}\n\n"
+                "Choose 'Save Recording…' to move it to a permanent location, "
+                "'Open Folder' to view it in Finder, or 'Close' to keep it where it is."
+            )
+        else:
+            box.setWindowTitle("Recording Interrupted")
+            detail = f"Reason: {reason}\n\n" if reason else ""
+            box.setText("Recording stopped unexpectedly, but your captured audio was preserved.")
+            box.setInformativeText(
+                f"{detail}Recovered file: {fname}\nLocation: {folder}"
+            )
+
+        save_btn = box.addButton("Save Recording…", QMessageBox.ButtonRole.AcceptRole)
+        open_btn = box.addButton("Open Folder", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("Close", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(save_btn)
+        box.exec()
+
+        clicked = box.clickedButton()
+        if clicked is save_btn:
+            default_dest = os.path.join(BASE_DIR, fname)
+            dest, _ = QFileDialog.getSaveFileName(
+                self.root,
+                "Save Recovered Recording",
+                default_dest,
+                "WAV Audio (*.wav)",
+            )
+            if dest:
+                if not dest.lower().endswith(".wav"):
+                    dest += ".wav"
+                try:
+                    shutil.move(recovery_path, dest)
+                    self._set_status(f"Recovered recording saved: {os.path.basename(dest)}")
+                    self._show_info(
+                        "Recording Recovered",
+                        f"Recovered audio saved to:\n{dest}",
+                    )
+                except Exception as exc:
+                    self._show_error(
+                        "Recovery Save Error",
+                        f"Could not save recovered recording:\n{exc}\n\n"
+                        f"Original file remains at:\n{recovery_path}",
+                    )
+        elif clicked is open_btn:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
+
+    def _check_pending_recoveries(self):
+        """Detect unrecovered recordings left on disk from an earlier crash/interruption."""
+        if self._closing or self._is_busy():
+            return
+        recovered = find_recoverable_recordings(BASE_DIR)
+        if recovered:
+            self._show_recording_recovery_dialog(recovered[0], from_startup=True)
+
+    def _begin_async_close_if_recording(self):
+        """Defer window close asynchronously while a recording finishes saving to disk."""
+        with self._state_lock:
+            t = self._active_thread
+            is_rec = self.recording
+        if not (is_rec and t is not None and t.is_alive()):
+            return False
+
+        if self._awaiting_rec_shutdown:
+            return True
+
+        self._awaiting_rec_shutdown = True
+        self._stop_event.set()
+        self._pause_event.set()
+        self._set_status("Saving recording before exit…")
+
+        dlg = QProgressDialog("Saving recording before closing…", None, 0, 0, self.root)
+        dlg.setWindowTitle("Saving Recording")
+        dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        dlg.setCancelButton(None)
+        dlg.setMinimumDuration(0)
+        dlg.show()
+        self._shutdown_progress_dlg = dlg
+
+        deadline = time.monotonic() + 20.0
+        timer = QTimer(self.root)
+        timer.setInterval(50)
+
+        def _poll_recording_exit():
+            if not t.is_alive() or time.monotonic() >= deadline:
+                timer.stop()
+                if self._shutdown_progress_dlg is not None:
+                    self._shutdown_progress_dlg.close()
+                    self._shutdown_progress_dlg = None
+                self._shutdown_poll_timer = None
+                self._awaiting_rec_shutdown = False
+                self.root._close_handled = True
+                self._shutdown_resources()
+                self.root.close()
+
+        timer.timeout.connect(_poll_recording_exit)
+        self._shutdown_poll_timer = timer
+        timer.start()
+        return True
 
     def _shutdown_resources(self):
         if self._closing:
             return
         self._closing = True
+        if self._shutdown_poll_timer is not None:
+            self._shutdown_poll_timer.stop()
+            self._shutdown_poll_timer = None
+        if self._shutdown_progress_dlg is not None:
+            self._shutdown_progress_dlg.close()
+            self._shutdown_progress_dlg = None
         self._app.removeEventFilter(self.root)
         self._meter_timer.stop()
         self._ui_bridge.shutdown()
@@ -4651,6 +3101,8 @@ class Window:
             t.join(timeout=15.0 if was_recording else 1.5)
 
     def on_close(self):
+        if self._begin_async_close_if_recording():
+            return
         self._shutdown_resources()
         self.root.close()
 
