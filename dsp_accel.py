@@ -262,10 +262,49 @@ def _load_library():
             except AttributeError:
                 has_input_meter = False
 
-            return lib, has_float_io, has_limiter, has_input_meter
+            has_sinc_resampler = False
+            try:
+                lib.dsp_resample_sinc_f64.argtypes = [
+                    _c_double_p,
+                    ctypes.c_size_t,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_size_t,
+                    ctypes.c_size_t,
+                    _c_double_p,
+                    _c_double_p,
+                ]
+                lib.dsp_resample_sinc_f64.restype = ctypes.c_size_t
+                has_sinc_resampler = True
+            except AttributeError:
+                has_sinc_resampler = False
+
+            has_mix_ramp = False
+            try:
+                lib.dsp_mix_channel_accum_ramp.argtypes = [
+                    _c_double_p,
+                    ctypes.c_size_t,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_size_t,
+                    ctypes.c_double,
+                    _c_double_p,
+                    _c_double_p,
+                    ctypes.c_int,
+                    _c_double_p,
+                    _c_double_p,
+                ]
+                lib.dsp_mix_channel_accum_ramp.restype = None
+                has_mix_ramp = True
+            except AttributeError:
+                has_mix_ramp = False
+
+            return lib, has_float_io, has_limiter, has_input_meter, has_sinc_resampler, has_mix_ramp
         except (OSError, AttributeError):
             continue
-    return None, False, False, False
+    return None, False, False, False, False, False
 
 
 def _init_backend():
@@ -274,13 +313,15 @@ def _init_backend():
         pref = "auto"
 
     if pref in ("auto", "c"):
-        lib, has_float_io, has_limiter, has_input_meter = _load_library()
+        lib, has_float_io, has_limiter, has_input_meter, has_sinc, has_ramp = _load_library()
         if lib is not None:
             return (
                 lib,
                 has_float_io,
                 has_limiter,
                 has_input_meter,
+                has_sinc,
+                has_ramp,
                 None,
                 "C",
                 "Native C DSP accelerator (libminidaw_dsp)",
@@ -292,6 +333,8 @@ def _init_backend():
 
             return (
                 None,
+                False,
+                False,
                 False,
                 False,
                 False,
@@ -307,13 +350,25 @@ def _init_backend():
         False,
         False,
         False,
+        False,
+        False,
         None,
         "Python",
         "Pure-Python DSP fallback (native C library and NumPy unavailable)",
     )
 
 
-LIB, HAS_FLOAT_IO, HAS_LIMITER, HAS_INPUT_METER, NP, BACKEND, BACKEND_DETAIL = _init_backend()
+(
+    LIB,
+    HAS_FLOAT_IO,
+    HAS_LIMITER,
+    HAS_INPUT_METER,
+    HAS_SINC_RESAMPLER,
+    HAS_MIX_RAMP,
+    NP,
+    BACKEND,
+    BACKEND_DETAIL,
+) = _init_backend()
 AVAILABLE = LIB is not None
 USE_NUMPY = (not AVAILABLE) and (NP is not None)
 

@@ -291,6 +291,151 @@ class TestDevicesAndTransport(unittest.TestCase):
         self.assertEqual(spy_fx.calls, 0)
         self.assertEqual(out_default, out_skipped)
 
+    def test_windowed_sinc_resampler_dc_aliasing_seek_and_c_parity(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1) Exact DC preservation (44.1 kHz -> 48 kHz)
+            dc_path = os.path.join(tmpdir, "dc_44k.wav")
+            dc_pcm = array.array("h", [16384] * 2048).tobytes()
+            with open_wav_write(dc_path, 1, 44100, 16, "pcm") as wf:
+                wf.writeframes(dc_pcm)
+            with open_wav_read(dc_path) as wf:
+                rdr = engine.StreamingWavReader(wf, 48000, quality="sinc")
+                blk1 = list(rdr.read(512))
+                blk2 = list(rdr.read(512))
+                self.assertEqual(len(blk1), 512)
+                self.assertEqual(len(blk2), 512)
+                for v in blk1 + blk2:
+                    self.assertAlmostEqual(v, 0.5, places=6)
+
+            # 2) Anti-aliasing rejection on 96 kHz -> 48 kHz downsampling of a 36 kHz tone
+            # (36 kHz is above 24 kHz target Nyquist; linear aliases badly at 12 kHz, sinc suppresses it)
+            alias_path = os.path.join(tmpdir, "tone_36k_at_96k.wav")
+            n96 = 8192
+            tone_36k = array.array(
+                "h",
+                [int(round(24000.0 * math.sin(2.0 * math.pi * 36000.0 * i / 96000.0))) for i in range(n96)],
+            ).tobytes()
+            with open_wav_write(alias_path, 1, 96000, 16, "pcm") as wf:
+                wf.writeframes(tone_36k)
+
+            with open_wav_read(alias_path) as wf_s, open_wav_read(alias_path) as wf_l:
+                rdr_s = engine.StreamingWavReader(wf_s, 48000, quality="sinc")
+                rdr_l = engine.StreamingWavReader(wf_l, 48000, quality="linear")
+                out_s = list(rdr_s.read(2048))
+                out_l = list(rdr_l.read(2048))
+            # Skip startup edge samples
+            mid_s = out_s[128:1920]
+            mid_l = out_l[128:1920]
+            rms_s = math.sqrt(sum(x * x for x in mid_s) / len(mid_s))
+            rms_l = math.sqrt(sum(x * x for x in mid_l) / len(mid_l))
+            self.assertGreater(rms_l, 0.1)
+            rejection_db = 20.0 * math.log10(max(1e-12, rms_s) / rms_l)
+            self.assertLess(rejection_db, -45.0)
+
+            # 3) Passband continuity across block boundary & mid-stream seek (1 kHz sine 44.1 -> 48 kHz)
+            sine_path = os.path.join(tmpdir, "sine_1k_44k.wav")
+            n44 = 8820
+            sine_1k = array.array(
+                "h",
+                [int(round(20000.0 * math.sin(2.0 * math.pi * 1000.0 * i / 44100.0))) for i in range(n44)],
+            ).tobytes()
+            with open_wav_write(sine_path, 1, 44100, 16, "pcm") as wf:
+                wf.writeframes(sine_1k)
+            with open_wav_read(sine_path) as wf_a, open_wav_read(sine_path) as wf_b:
+                rdr_a = engine.StreamingWavReader(wf_a, 48000, quality="sinc")
+                rdr_b = engine.StreamingWavReader(wf_b, 48000, quality="sinc")
+                a1 = list(rdr_a.read(480))
+                a2 = list(rdr_a.read(480))
+                rdr_b.seek(480 / 48000.0)
+                b2 = list(rdr_b.read(480))
+                # Seeking to 0.01s matches continuous streaming right at the seek boundary
+                max_diff = max(abs(x - y) for x, y in zip(a2, b2))
+                self.assertLess(max_diff, 1e-6)
+
+            # 4) C vs Pure Python kernel numerical parity
+            if dsp_accel.LIB is not None and getattr(dsp_accel, "HAS_SINC_RESAMPLER", False):
+                src_vals = [math.sin(2.0 * math.pi * 1000.0 * i / 44100.0) for i in range(512)]
+                src_arr = dsp_accel.as_f64_array(src_vals)
+                out_c = dsp_accel.alloc_f64(256)
+                out_pos = ctypes.c_double(12.37)
+                n_c = dsp_accel.LIB.dsp_resample_sinc_f64(
+                    dsp_accel.f64_ptr(src_arr),
+                    len(src_vals),
+                    12.37,
+                    44100.0 / 48000.0,
+                    256,
+                    8,
+                    dsp_accel.f64_ptr(out_c),
+                    ctypes.byref(out_pos),
+                )
+                self.assertEqual(n_c, 256)
+                # Verify against pure-Python reader on identical waveform
+                with open_wav_read(sine_path) as wf_p:
+                    rdr_p = engine.StreamingWavReader(wf_p, 48000, quality="sinc")
+                    rdr_p._use_c = False
+                    rdr_p._use_c_sinc = False
+                    rdr_p._use_np = False
+                    rdr_p._buf = []
+                    py_blk = list(rdr_p.read(256))
+                with open_wav_read(sine_path) as wf_c:
+                    rdr_c = engine.StreamingWavReader(wf_c, 48000, quality="sinc")
+                    c_blk = list(rdr_c.read(256))
+                self.assertLess(max(abs(x - y) for x, y in zip(py_blk, c_blk)), 1e-11)
+
+    def test_gain_smoother_ramps_without_step_clicks(self):
+        ch = engine.ChannelState(0)
+        ch.set_filepath("dc.wav")
+        ch.set_volume(1.0)
+        ch.set_pan(0.5)
+        dc = [0.5] * 1024
+        smoother = engine.MixGainSmoother(ramp_ms=10.0)
+
+        # Block 1 initializes smoother cleanly at steady-state unity (no fade-in)
+        raw1 = engine.mix_stereo_chunk(
+            [dc], [ch.snapshot()], 48000, out_format="float32", gain_smoother=smoother
+        )
+        f1 = array.array("f")
+        f1.frombytes(raw1)
+        expected_steady = 0.5 * math.cos(math.pi * 0.25)
+        self.assertAlmostEqual(f1[0], expected_steady, places=5)
+        self.assertAlmostEqual(f1[-2], expected_steady, places=5)
+
+        # Block 2 mutes channel: must ramp smoothly from steady -> 0 over ~480 samples (no step click)
+        ch.set_mute(True)
+        raw2 = engine.mix_stereo_chunk(
+            [dc], [ch.snapshot()], 48000, out_format="float32", gain_smoother=smoother
+        )
+        f2 = array.array("f")
+        f2.frombytes(raw2)
+        left2 = [f2[i] for i in range(0, len(f2), 2)]
+        self.assertGreater(left2[0], expected_steady * 0.95)
+        self.assertAlmostEqual(left2[479], 0.0, places=5)
+        self.assertAlmostEqual(left2[-1], 0.0, places=5)
+        max_step = max(abs(left2[k] - left2[k - 1]) for k in range(1, len(left2)))
+        self.assertLess(max_step, 0.002)
+
+        # Block 3 stays muted -> silent
+        raw3 = engine.mix_stereo_chunk(
+            [dc], [ch.snapshot()], 48000, out_format="float32", gain_smoother=smoother
+        )
+        f3 = array.array("f")
+        f3.frombytes(raw3)
+        self.assertTrue(all(v == 0.0 for v in f3))
+
+    def test_delay_soft_clipping_saturation_smooth_above_unity(self):
+        from Delay import DelayProcessor
+
+        sr = 48000
+        d = DelayProcessor(delay_ms=10.0, feedback=0.85, mix=1.0)
+        # Drive delay with hot DC=1.2 for 100 ms so feedback exceeds 1.0 -> soft tanh saturation < 1.5
+        hot = [1.2] * 4800
+        out = list(d.process(hot, sr))
+        self.assertTrue(all(math.isfinite(x) for x in out))
+        peak = max(abs(x) for x in out)
+        # Must soft-saturate smoothly between 1.0 and 1.5 (never exceeding 1.5)
+        self.assertGreater(peak, 1.15)
+        self.assertLess(peak, 1.5)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,4 @@
-"""WAV decoding, continuous linear resampling, and waveform peak extraction."""
+"""WAV decoding, band-limited windowed-sinc & linear resampling, and waveform peak extraction."""
 import array
 import ctypes
 import math
@@ -216,9 +216,9 @@ def resample_linear(samples, target_len):
 
 
 class StreamingWavReader:
-    """Phase-accurate streaming WAV reader with continuous linear resampling."""
+    """Phase-accurate streaming WAV reader with continuous windowed-sinc (or linear) resampling."""
 
-    def __init__(self, wf, dst_rate):
+    def __init__(self, wf, dst_rate, quality="sinc"):
         self.wf = wf
         self.nch = wf.getnchannels()
         self.sw = wf.getsampwidth()
@@ -226,7 +226,14 @@ class StreamingWavReader:
         self.src_rate = max(1, wf.getframerate())
         self.dst_rate = max(1, int(dst_rate))
         self.step = self.src_rate / float(self.dst_rate)
+        self.quality = "linear" if quality == "linear" else "sinc"
+        self._half = (
+            min(64, max(8, int(math.ceil(8.0 * max(1.0, self.step)))))
+            if self.quality == "sinc"
+            else 1
+        )
         self._use_c = _dsp is not None and _dsp.AVAILABLE
+        self._use_c_sinc = self._use_c and getattr(_dsp, "HAS_SINC_RESAMPLER", False)
         self._use_np = (not self._use_c) and (_dsp is not None and _dsp.USE_NUMPY)
         if self._use_c:
             self._buf = array.array("d")
@@ -247,7 +254,10 @@ class StreamingWavReader:
                 return _dsp.NP.empty(0, dtype=_dsp.NP.float64) if self._use_np else []
             return decode_pcm_to_mono_float(raw, self.sw, self.nch, self.sample_format)
 
-        needed = int(math.floor(self._pos + (out_frames - 1) * self.step)) + 2
+        use_sinc = self.quality == "sinc"
+        half = self._half if use_sinc else 1
+        needed = int(math.floor(self._pos + (out_frames - 1) * self.step)) + half + 2
+
         if self._use_np:
             np = _dsp.NP
             chunks = [self._buf] if self._buf.size > 0 else []
@@ -277,11 +287,13 @@ class StreamingWavReader:
                 max_steps = int(math.floor((avail - 1e-12 - self._pos) / self.step)) + 1
                 count = min(out_frames, max(0, max_steps))
             if count <= 0:
-                self._buf = buf
+                self._buf = np.empty(0, dtype=np.float64) if self._eof else buf
+                if self._eof:
+                    self._pos = 0.0
                 return np.empty(0, dtype=np.float64)
 
             positions = self._pos + np.arange(count, dtype=np.float64) * self.step
-            i0 = positions.astype(np.intp)
+            i0 = np.floor(positions).astype(np.intp)
             valid = i0 < avail
             if not np.all(valid):
                 positions = positions[valid]
@@ -291,12 +303,35 @@ class StreamingWavReader:
                 self._buf = buf
                 return np.empty(0, dtype=np.float64)
 
-            frac = positions - i0
-            i1 = np.minimum(i0 + 1, avail - 1)
-            out = buf[i0] * (1.0 - frac) + buf[i1] * frac
-            pos = self._pos + count * self.step
+            if use_sinc:
+                cutoff = (0.96 / self.step) if self.step > 1.0 else 1.0
+                k_offsets = np.arange(-half + 1, half + 1, dtype=np.intp)
+                k_mat = i0[:, None] + k_offsets[None, :]
+                x_mat = positions[:, None] - k_mat
+                sinc_mat = cutoff * np.sinc(cutoff * x_mat)
+                u_mat = x_mat / float(half)
+                win_mat = np.maximum(
+                    0.0,
+                    0.42 + 0.5 * np.cos(math.pi * u_mat) + 0.08 * np.cos(2.0 * math.pi * u_mat),
+                )
+                coeffs = win_mat * sinc_mat
+                idx_mat = np.clip(k_mat, 0, avail - 1)
+                acc = np.sum(buf[idx_mat] * coeffs, axis=1)
+                wsum = np.sum(coeffs, axis=1)
+                safe_w = np.where(np.abs(wsum) > 1e-12, wsum, 1.0)
+                out = np.where(np.abs(wsum) > 1e-12, acc / safe_w, buf[np.clip(i0, 0, avail - 1)])
+            else:
+                frac = positions - i0
+                i1 = np.minimum(i0 + 1, avail - 1)
+                out = buf[i0] * (1.0 - frac) + buf[i1] * frac
 
-            drop = int(pos)
+            pos = self._pos + count * self.step
+            if self._eof and pos >= avail:
+                self._buf = np.empty(0, dtype=np.float64)
+                self._pos = 0.0
+                return out
+
+            drop = max(0, int(pos) - half) if use_sinc else int(pos)
             if drop > 0:
                 if drop >= avail:
                     self._buf = np.empty(0, dtype=np.float64)
@@ -322,21 +357,90 @@ class StreamingWavReader:
         if avail == 0:
             return []
 
-        if self._use_c:
+        if self._use_c and (not use_sinc or self._use_c_sinc):
             out = _dsp.alloc_f64(out_frames)
             out_pos = ctypes.c_double(self._pos)
-            produced = _dsp.LIB.dsp_resample_linear_f64(
-                _dsp.f64_ptr(buf),
-                avail,
-                self._pos,
-                self.step,
-                out_frames,
-                _dsp.f64_ptr(out),
-                ctypes.byref(out_pos),
-            )
+            if use_sinc:
+                produced = _dsp.LIB.dsp_resample_sinc_f64(
+                    _dsp.f64_ptr(buf),
+                    avail,
+                    self._pos,
+                    self.step,
+                    out_frames,
+                    half,
+                    _dsp.f64_ptr(out),
+                    ctypes.byref(out_pos),
+                )
+            else:
+                produced = _dsp.LIB.dsp_resample_linear_f64(
+                    _dsp.f64_ptr(buf),
+                    avail,
+                    self._pos,
+                    self.step,
+                    out_frames,
+                    _dsp.f64_ptr(out),
+                    ctypes.byref(out_pos),
+                )
             pos = out_pos.value
             if produced < out_frames:
                 out = out[:produced]
+        elif use_sinc:
+            pos = self._pos
+            step = self.step
+            cutoff = (0.96 / step) if step > 1.0 else 1.0
+            inv_half = 1.0 / float(half)
+            pi = math.pi
+            da = -pi * cutoff
+            cs_a = math.cos(da)
+            sn_a = math.sin(da)
+            db = -pi * inv_half
+            cs_b = math.cos(db)
+            sn_b = math.sin(db)
+            sin_fn = math.sin
+            cos_fn = math.cos
+            last = avail - 1
+            out = []
+            append = out.append
+
+            for _ in range(out_frames):
+                if pos >= avail:
+                    break
+                center = int(math.floor(pos))
+                k_start = center - half + 1
+                k_end = center + half
+                x = pos - k_start
+                a0 = pi * cutoff * x
+                s_a = sin_fn(a0)
+                c_a = cos_fn(a0)
+                b0 = pi * x * inv_half
+                s_b = sin_fn(b0)
+                c_b = cos_fn(b0)
+
+                acc = 0.0
+                wsum = 0.0
+                for k in range(k_start, k_end + 1):
+                    if -1e-12 < x < 1e-12:
+                        sinc_v = cutoff
+                    else:
+                        sinc_v = s_a / (pi * x)
+                    w = 0.42 + 0.5 * c_b + 0.08 * (2.0 * c_b * c_b - 1.0)
+                    if w < 0.0:
+                        w = 0.0
+                    coeff = w * sinc_v
+                    idx = 0 if k < 0 else (last if k > last else k)
+                    acc += buf[idx] * coeff
+                    wsum += coeff
+
+                    x -= 1.0
+                    s_a, c_a = s_a * cs_a + c_a * sn_a, c_a * cs_a - s_a * sn_a
+                    s_b, c_b = s_b * cs_b + c_b * sn_b, c_b * cs_b - s_b * sn_b
+
+                if wsum > 1e-12 or wsum < -1e-12:
+                    append(acc / wsum)
+                else:
+                    ci = 0 if center < 0 else (last if center > last else center)
+                    append(buf[ci])
+                pos += step
         else:
             pos = self._pos
             step = self.step
@@ -355,7 +459,12 @@ class StreamingWavReader:
                     append(buf[last])
                 pos += step
 
-        drop = int(pos)
+        if self._eof and pos >= avail:
+            self._buf = array.array("d") if self._use_c else []
+            self._pos = 0.0
+            return out
+
+        drop = max(0, int(pos) - half) if use_sinc else int(pos)
         if drop > 0:
             if drop >= avail:
                 self._buf = array.array("d") if self._use_c else []
@@ -368,7 +477,7 @@ class StreamingWavReader:
         return out
 
     def seek(self, target_sec):
-        """Seek to target_sec preserving fractional sample alignment."""
+        """Seek to target_sec preserving fractional sample alignment and sinc lookbehind."""
         exact_frame = max(0.0, float(target_sec) * self.src_rate)
         nframes = self.wf.getnframes()
         if self._use_c:
@@ -384,9 +493,11 @@ class StreamingWavReader:
             self._eof = True
         else:
             base_frame = int(math.floor(exact_frame))
-            self.wf.setpos(base_frame)
+            use_pre = self.quality == "sinc" and self.src_rate != self.dst_rate
+            pre_frame = max(0, base_frame - self._half) if use_pre else base_frame
+            self.wf.setpos(pre_frame)
             self._buf = empty
-            self._pos = exact_frame - base_frame
+            self._pos = exact_frame - pre_frame
             self._eof = False
 
     def close(self):

@@ -188,7 +188,16 @@ class DelayProcessor:
                 delayed = np.where(np.isfinite(delayed), delayed, 0.0)
 
                 x_blk = x[pos : pos + k]
-                fb_val = np.clip(x_blk + delayed * feedback, -1.5, 1.5)
+                fb_raw = x_blk + delayed * feedback
+                fb_val = np.where(
+                    fb_raw > 1.0,
+                    1.0 + 0.5 * np.tanh((fb_raw - 1.0) * 2.0),
+                    np.where(
+                        fb_raw < -1.0,
+                        -1.0 - 0.5 * np.tanh((-fb_raw - 1.0) * 2.0),
+                        fb_raw,
+                    ),
+                )
                 fb_val = np.where(np.abs(fb_val) < 1e-30, 0.0, fb_val)
 
                 if write_idx + k <= buf_len:
@@ -233,10 +242,10 @@ class DelayProcessor:
             if not isfinite(delayed):
                 delayed = 0.0
             fb_val = x + delayed * feedback
-            if fb_val > 1.5:
-                fb_val = 1.5
-            elif fb_val < -1.5:
-                fb_val = -1.5
+            if fb_val > 1.0:
+                fb_val = 1.0 + 0.5 * math.tanh((fb_val - 1.0) * 2.0)
+            elif fb_val < -1.0:
+                fb_val = -1.0 - 0.5 * math.tanh((-fb_val - 1.0) * 2.0)
             elif -1e-30 < fb_val < 1e-30:
                 fb_val = 0.0
             buf[write_idx] = fb_val

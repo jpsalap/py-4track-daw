@@ -10,6 +10,37 @@ except Exception:
     _dsp = None
 
 
+class MixGainSmoother:
+    """Tracks per-channel L/R and master gains across live blocks for zipper-free linear ramping."""
+
+    def __init__(self, num_channels=4, ramp_ms=10.0):
+        self._num_channels = max(1, int(num_channels))
+        self._ramp_ms = max(1.0, float(ramp_ms))
+        self.reset()
+
+    def reset(self):
+        self._ch_gains = {}
+        self._master_gain = None
+
+    def ramp_frames(self, sample_rate, block_len):
+        sr = max(1.0, float(sample_rate))
+        return max(1, min(int(block_len), int(round(sr * self._ramp_ms * 0.001))))
+
+    def step_channel(self, ch_idx, target_l, target_r):
+        prev = self._ch_gains.get(ch_idx)
+        self._ch_gains[ch_idx] = (target_l, target_r)
+        if prev is None:
+            return target_l, target_r
+        return prev
+
+    def step_master(self, target_gain):
+        prev = self._master_gain
+        self._master_gain = target_gain
+        if prev is None:
+            return target_gain
+        return prev
+
+
 def mix_stereo_chunk(
     channel_chunks,
     snapshots,
@@ -29,6 +60,7 @@ def mix_stereo_chunk(
     clamp_float=True,
     buffer_pool=None,
     skip_inaudible_fx=False,
+    gain_smoother=None,
 ):
     """
     Process per-channel mono float chunks through enabled effects, polarity inversion,
@@ -158,17 +190,118 @@ def mix_stereo_chunk(
     for i, snap, samples in processed:
         is_audible = (not snap.mute) and (not any_solo or snap.solo)
         if not is_audible or snap.volume <= 0.0:
+            l_gain = 0.0
+            r_gain = 0.0
+            abs_gain = 0.0
+        else:
+            gain = -snap.volume if snap.polarity_invert else snap.volume
+            abs_gain = abs(gain)
+            angle = snap.pan * half_pi
+            l_gain = gain * math.cos(angle)
+            r_gain = gain * math.sin(angle)
+
+        if gain_smoother is not None:
+            prev_l, prev_r = gain_smoother.step_channel(i, l_gain, r_gain)
+            needs_ramp = abs(prev_l - l_gain) > 1e-9 or abs(prev_r - r_gain) > 1e-9
+        else:
+            prev_l, prev_r = l_gain, r_gain
+            needs_ramp = False
+
+        if not needs_ramp and l_gain == 0.0 and r_gain == 0.0:
             continue
-
-        gain = -snap.volume if snap.polarity_invert else snap.volume
-        abs_gain = abs(gain)
-
-        angle = snap.pan * half_pi
-        l_gain = gain * math.cos(angle)
-        r_gain = gain * math.sin(angle)
 
         want_vu = out_levels is not None and i < len(out_levels)
         want_pk = out_peaks is not None and i < len(out_peaks)
+
+        if needs_ramp:
+            ramp_n = gain_smoother.ramp_frames(sample_rate, max_len)
+            if use_c and getattr(_dsp, "HAS_MIX_RAMP", False):
+                s_arr = _dsp.as_f64_array(samples)
+                if want_vu or want_pk:
+                    vu_c = ctypes.c_double(0.0)
+                    pk_c = ctypes.c_double(0.0)
+                    _dsp.LIB.dsp_mix_channel_accum_ramp(
+                        _dsp.f64_ptr(s_arr),
+                        max_len,
+                        prev_l,
+                        l_gain,
+                        prev_r,
+                        r_gain,
+                        ramp_n,
+                        abs_gain,
+                        ml_ptr,
+                        mr_ptr,
+                        1,
+                        ctypes.byref(vu_c),
+                        ctypes.byref(pk_c),
+                    )
+                    if want_vu:
+                        out_levels[i] = vu_c.value
+                    if want_pk:
+                        out_peaks[i] = pk_c.value
+                else:
+                    _dsp.LIB.dsp_mix_channel_accum_ramp(
+                        _dsp.f64_ptr(s_arr),
+                        max_len,
+                        prev_l,
+                        l_gain,
+                        prev_r,
+                        r_gain,
+                        ramp_n,
+                        abs_gain,
+                        ml_ptr,
+                        mr_ptr,
+                        0,
+                        None,
+                        None,
+                    )
+            elif use_np:
+                s_np = np.asarray(samples, dtype=np.float64)
+                t_ramp = (np.arange(1, ramp_n + 1, dtype=np.float64)) / float(ramp_n)
+                if ramp_n < max_len:
+                    lg_vec = np.empty(max_len, dtype=np.float64)
+                    rg_vec = np.empty(max_len, dtype=np.float64)
+                    lg_vec[:ramp_n] = prev_l + (l_gain - prev_l) * t_ramp
+                    rg_vec[:ramp_n] = prev_r + (r_gain - prev_r) * t_ramp
+                    lg_vec[ramp_n:] = l_gain
+                    rg_vec[ramp_n:] = r_gain
+                else:
+                    lg_vec = prev_l + (l_gain - prev_l) * t_ramp
+                    rg_vec = prev_r + (r_gain - prev_r) * t_ramp
+                master_left += s_np * lg_vec
+                master_right += s_np * rg_vec
+                if want_vu:
+                    out_levels[i] = math.sqrt(float(np.dot(s_np, s_np)) * inv_len) * sqrt2 * abs_gain
+                if want_pk:
+                    out_peaks[i] = float(np.max(np.abs(s_np))) * abs_gain
+            else:
+                inv_ramp = 1.0 / float(ramp_n)
+                dl = (l_gain - prev_l) * inv_ramp
+                dr = (r_gain - prev_r) * inv_ramp
+                lg = prev_l
+                rg = prev_r
+                sum_sq = 0.0
+                ch_peak = 0.0
+                for j in range(max_len):
+                    if j < ramp_n:
+                        lg += dl
+                        rg += dr
+                    else:
+                        lg = l_gain
+                        rg = r_gain
+                    s = samples[j]
+                    if want_vu or want_pk:
+                        sum_sq += s * s
+                        a = s if s >= 0.0 else -s
+                        if a > ch_peak:
+                            ch_peak = a
+                    master_left[j] += s * lg
+                    master_right[j] += s * rg
+                if want_vu:
+                    out_levels[i] = math.sqrt(sum_sq * inv_len) * sqrt2 * abs_gain
+                if want_pk:
+                    out_peaks[i] = ch_peak * abs_gain
+            continue
 
         if use_c:
             s_arr = _dsp.as_f64_array(samples)
@@ -234,6 +367,31 @@ def mix_stereo_chunk(
                 master_right[j] += s * r_gain
 
     m_gain = float(master_gain)
+    if gain_smoother is not None:
+        prev_m = gain_smoother.step_master(m_gain)
+        if abs(prev_m - m_gain) > 1e-9:
+            m_ramp_n = gain_smoother.ramp_frames(sample_rate, max_len)
+            if use_np:
+                t_m = (np.arange(1, m_ramp_n + 1, dtype=np.float64)) / float(m_ramp_n)
+                if m_ramp_n < max_len:
+                    mg_vec = np.empty(max_len, dtype=np.float64)
+                    mg_vec[:m_ramp_n] = prev_m + (m_gain - prev_m) * t_m
+                    mg_vec[m_ramp_n:] = m_gain
+                else:
+                    mg_vec = prev_m + (m_gain - prev_m) * t_m
+                master_left *= mg_vec
+                master_right *= mg_vec
+            else:
+                dm = (m_gain - prev_m) / float(m_ramp_n)
+                mg = prev_m
+                for j in range(max_len):
+                    if j < m_ramp_n:
+                        mg += dm
+                    else:
+                        mg = m_gain
+                    master_left[j] *= mg
+                    master_right[j] *= mg
+            m_gain = 1.0
     if master_limiter is not None:
         master_limiter.process_stereo_inplace(
             master_left, master_right, max_len, sample_rate, pre_gain=m_gain

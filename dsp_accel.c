@@ -494,10 +494,10 @@ void dsp_delay_process(
             delayed = 0.0;
         }
         double fb_val = x + delayed * feedback;
-        if (fb_val > 1.5) {
-            fb_val = 1.5;
-        } else if (fb_val < -1.5) {
-            fb_val = -1.5;
+        if (fb_val > 1.0) {
+            fb_val = 1.0 + 0.5 * tanh((fb_val - 1.0) * 2.0);
+        } else if (fb_val < -1.0) {
+            fb_val = -1.0 - 0.5 * tanh((-fb_val - 1.0) * 2.0);
         } else if (fb_val > -DENORMAL_FLOOR && fb_val < DENORMAL_FLOOR) {
             fb_val = 0.0;
         }
@@ -1065,4 +1065,198 @@ void dsp_meter_i16_mono(
     }
     if (out_vu) *out_vu = sqrt(sq / (double)n) * (SQRT2_VAL / 32768.0);
     if (out_peak) *out_peak = (double)pk / 32768.0;
+}
+
+/*
+ * Band-limited Blackman-windowed sinc resampler with automatic anti-aliasing
+ * cutoff scaling when downsampling (step > 1.0). Uses angle-addition phasor
+ * recurrences so each output frame executes only 2 trig calls regardless of
+ * tap count, while keeping double-precision DC gain exact (1.000000).
+ */
+size_t dsp_resample_sinc_f64(
+    const double *src,
+    size_t src_len,
+    double start_pos,
+    double step,
+    size_t max_out,
+    size_t half_width,
+    double *out,
+    double *out_pos
+) {
+    if (!src || !out || src_len == 0 || max_out == 0 || !isfinite(step) || step <= 0.0) {
+        if (out_pos) {
+            *out_pos = start_pos;
+        }
+        return 0;
+    }
+    if (!isfinite(start_pos) || start_pos < 0.0) {
+        start_pos = 0.0;
+    }
+
+    size_t half = half_width;
+    if (half < 4) {
+        half = 4;
+    } else if (half > 64) {
+        half = 64;
+    }
+
+    const double cutoff = (step > 1.0) ? (0.96 / step) : 1.0;
+    const double inv_half = 1.0 / (double)half;
+    const double da = -M_PI * cutoff;
+    const double cs_a = cos(da);
+    const double sn_a = sin(da);
+    const double db = -M_PI * inv_half;
+    const double cs_b = cos(db);
+    const double sn_b = sin(db);
+
+    const ptrdiff_t half_i = (ptrdiff_t)half;
+    const ptrdiff_t last_i = (ptrdiff_t)(src_len - 1);
+    double pos = start_pos;
+    size_t produced = 0;
+
+    for (size_t j = 0; j < max_out; ++j) {
+        if (pos >= (double)src_len) {
+            break;
+        }
+        ptrdiff_t center = (ptrdiff_t)floor(pos);
+        ptrdiff_t k_start = center - half_i + 1;
+        ptrdiff_t k_end = center + half_i;
+
+        double x = pos - (double)k_start;
+        double a0 = M_PI * cutoff * x;
+        double s_a = sin(a0);
+        double c_a = cos(a0);
+        double b0 = M_PI * x * inv_half;
+        double s_b = sin(b0);
+        double c_b = cos(b0);
+
+        double acc = 0.0;
+        double wsum = 0.0;
+
+        for (ptrdiff_t k = k_start; k <= k_end; ++k) {
+            double sinc_v;
+            if (x > -1e-12 && x < 1e-12) {
+                sinc_v = cutoff;
+            } else {
+                sinc_v = s_a / (M_PI * x);
+            }
+            double w = 0.42 + 0.5 * c_b + 0.08 * (2.0 * c_b * c_b - 1.0);
+            if (w < 0.0) {
+                w = 0.0;
+            }
+            double coeff = w * sinc_v;
+            ptrdiff_t idx = k < 0 ? 0 : (k > last_i ? last_i : k);
+            double sv = src[idx];
+            if (!isfinite(sv)) {
+                sv = 0.0;
+            }
+            acc += sv * coeff;
+            wsum += coeff;
+
+            x -= 1.0;
+            double next_sa = s_a * cs_a + c_a * sn_a;
+            double next_ca = c_a * cs_a - s_a * sn_a;
+            s_a = next_sa;
+            c_a = next_ca;
+
+            double next_sb = s_b * cs_b + c_b * sn_b;
+            double next_cb = c_b * cs_b - s_b * sn_b;
+            s_b = next_sb;
+            c_b = next_cb;
+        }
+
+        if (wsum > 1e-12 || wsum < -1e-12) {
+            out[produced] = acc / wsum;
+        } else {
+            ptrdiff_t ci = center < 0 ? 0 : (center > last_i ? last_i : center);
+            out[produced] = isfinite(src[ci]) ? src[ci] : 0.0;
+        }
+        produced += 1;
+        pos += step;
+    }
+
+    if (out_pos) {
+        *out_pos = pos;
+    }
+    return produced;
+}
+
+/*
+ * Accumulate a mono channel into stereo master buffers with linear per-sample
+ * gain/pan ramp smoothing over the first ramp_n frames (eliminates zipper noise
+ * and Mute/Solo/fader clicks).
+ */
+void dsp_mix_channel_accum_ramp(
+    const double *samples,
+    size_t n,
+    double l_start,
+    double l_end,
+    double r_start,
+    double r_end,
+    size_t ramp_n,
+    double abs_gain_end,
+    double *master_left,
+    double *master_right,
+    int compute_meters,
+    double *out_vu,
+    double *out_peak
+) {
+    if (!samples || !master_left || !master_right || n == 0) {
+        return;
+    }
+    if (ramp_n > n) {
+        ramp_n = n;
+    }
+    const double inv_ramp = (ramp_n > 0) ? (1.0 / (double)ramp_n) : 0.0;
+    const double dl = (l_end - l_start) * inv_ramp;
+    const double dr = (r_end - r_start) * inv_ramp;
+    double lg = l_start;
+    double rg = r_start;
+
+    if (compute_meters) {
+        double sum_sq = 0.0;
+        double ch_peak = 0.0;
+        for (size_t j = 0; j < n; ++j) {
+            if (j < ramp_n) {
+                lg += dl;
+                rg += dr;
+            } else {
+                lg = l_end;
+                rg = r_end;
+            }
+            double s = samples[j];
+            if (!isfinite(s)) {
+                s = 0.0;
+            }
+            sum_sq += s * s;
+            double a = s >= 0.0 ? s : -s;
+            if (a > ch_peak) {
+                ch_peak = a;
+            }
+            master_left[j] += s * lg;
+            master_right[j] += s * rg;
+        }
+        if (out_vu) {
+            *out_vu = sqrt(sum_sq / (double)n) * SQRT2_VAL * abs_gain_end;
+        }
+        if (out_peak) {
+            *out_peak = ch_peak * abs_gain_end;
+        }
+    } else {
+        for (size_t j = 0; j < n; ++j) {
+            if (j < ramp_n) {
+                lg += dl;
+                rg += dr;
+            } else {
+                lg = l_end;
+                rg = r_end;
+            }
+            double s = samples[j];
+            if (!isfinite(s)) {
+                s = 0.0;
+            }
+            master_left[j] += s * lg;
+            master_right[j] += s * rg;
+        }
+    }
 }

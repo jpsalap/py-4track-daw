@@ -9,7 +9,7 @@ from engine.devices import (
     open_overdub_output_stream,
 )
 from engine.exporter import render_offline_bounce
-from engine.mixer import mix_stereo_chunk
+from engine.mixer import MixGainSmoother, mix_stereo_chunk
 from engine.recorder import (
     RECOVERY_ARCHIVE_DIR,
     RECOVERY_PREFIX,
@@ -45,6 +45,7 @@ __all__ = [
     "ChannelSnapshot",
     "ChannelState",
     "MixBufferPool",
+    "MixGainSmoother",
     "PrefetchChannelReaders",
     "RECOVERY_ARCHIVE_DIR",
     "RECOVERY_PREFIX",

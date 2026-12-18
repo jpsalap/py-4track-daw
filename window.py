@@ -179,6 +179,7 @@ from engine import (
     ChannelSnapshot,
     ChannelState,
     MixBufferPool,
+    MixGainSmoother,
     PrefetchChannelReaders,
     RECOVERY_ARCHIVE_DIR,
     RECOVERY_PREFIX,
@@ -2302,6 +2303,7 @@ class Window:
             prefetch = PrefetchChannelReaders(readers, self.buffer)
             tail = TailTracker()
             buffer_pool = MixBufferPool(self.buffer)
+            gain_smoother = MixGainSmoother()
 
             def _apply_seek(target_sec):
                 nonlocal frames_played
@@ -2310,6 +2312,7 @@ class Window:
                     ch_s.reset_effects()
                 if hasattr(self, "_master_limiter"):
                     self._master_limiter.reset()
+                gain_smoother.reset()
                 frames_played = int(round(target_sec * session_rate))
                 tail.reset()
 
@@ -2408,6 +2411,7 @@ class Window:
                     out_format=out_fmt,
                     clamp_float=True,
                     buffer_pool=buffer_pool,
+                    gain_smoother=gain_smoother,
                 )
                 self._set_meter_peaks(
                     chunk_levels, master_levels, chunk_true_peaks, master_true_peaks
@@ -2608,6 +2612,7 @@ class Window:
             last_ui_update = 0.0
             overdub_tail = TailTracker()
             buffer_pool = MixBufferPool(self.buffer)
+            overdub_smoother = MixGainSmoother()
             armed_set = set(armed_indices)
             chunk_levels = [0.0, 0.0, 0.0, 0.0]
             master_levels = [0.0, 0.0]
@@ -2689,6 +2694,7 @@ class Window:
                             out_format=overdub_out_fmt,
                             clamp_float=True,
                             buffer_pool=buffer_pool,
+                            gain_smoother=overdub_smoother,
                         )
                         if pcm_bytes:
                             out_stream.write(pcm_bytes)

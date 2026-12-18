@@ -387,8 +387,8 @@ function createJsBackend(sampleRate) {
             const rIdx = wIdx >= dSamp ? wIdx - dSamp : wIdx + len - dSamp;
             const delayed = buf[rIdx];
             let fbVal = x + delayed * fb;
-            if (fbVal > 1.5) fbVal = 1.5;
-            else if (fbVal < -1.5) fbVal = -1.5;
+            if (fbVal > 1.0) fbVal = 1.0 + 0.5 * Math.tanh((fbVal - 1.0) * 2.0);
+            else if (fbVal < -1.0) fbVal = -1.0 - 0.5 * Math.tanh((-fbVal - 1.0) * 2.0);
             buf[wIdx] = fbVal;
             dst[j] = x * dry + delayed * mix;
             wIdx += 1;

@@ -61,16 +61,20 @@ Each of the four channels processes audio through a deterministic real-time sign
 ### Module Breakdown
 
 * **`engine/`** — Headless, Qt-free audio engine package:
+  * `engine/buffers.py` — Reusable per-block scratch buffer pool (`MixBufferPool`) eliminating hot-loop audio allocations.
   * `engine/channel.py` — Lock-protected `ChannelState` & immutable `ChannelSnapshot` records.
-  * `engine/mixer.py` — 64-bit stereo summing, parallel FX chain dispatch, constant-power pan, VU/peak metering, Master Limiter, and TPDF-dithered PCM/float packing.
-  * `engine/exporter.py` — Atomic offline bounce (`render_offline_bounce()`) via temporary file + `os.replace()`.
+  * `engine/devices.py` — PortAudio device enumeration (`list_audio_devices()`), selectable buffer sizes (`128`/`256`/`512`/`1024`), and output/input/overdub stream negotiation with automatic sample-rate and format fallback.
+  * `engine/mixer.py` — 64-bit stereo summing, parallel FX chain dispatch, zipper-free gain/pan/Mute smoothing (`MixGainSmoother`), constant-power pan, VU/peak metering, Master Limiter, and TPDF-dithered PCM/float packing.
+  * `engine/exporter.py` — Atomic offline bounce (`render_offline_bounce()`) via temporary file + `os.replace()`, skipping FX on muted/non-soloed tracks.
   * `engine/recorder.py` — Deadlock-free bounded-queue disk recorder (`StreamingWavRecorder`), periodic float32 header checkpointing, and interrupted recording recovery (`find_recoverable_recordings()`, `recover_recording_to_path()`).
-  * `engine/resampler.py` — Continuous phase-accurate streaming WAV reader (`StreamingWavReader`) and dual-layer Peak + RMS waveform extractor.
+  * `engine/resampler.py` — Continuous phase-accurate streaming WAV reader (`StreamingWavReader`) with Blackman-windowed sinc resampling (automatic anti-aliasing cutoff on downsampling, C99 + NumPy + Pure Python) and dual-layer Peak + RMS waveform extraction.
   * `engine/tails.py` — Unified Delay & Chorus tail ring-out duration and continuous-silence cycle calculations.
-* **`window.py`** — Main PySide6 `QMainWindow` DAW console, PyAudio stream lifecycle, recording recovery dialog, asynchronous non-blocking recording shutdown, `_UiBridge` queued signal dispatcher, and meter/playhead loop.
-* **`ui_widgets.py`** — Custom HiDPI `QPainter` DAW controls: `WaveformTimeline` (zoomable 4-track Peak + RMS arrange view with drag-and-drop), `ChannelMeter` (VU LED meter), `PeakReadout` (tabular monospace dBFS peak/clip badge), `DawFader` + `FaderWithScale`, `PanSlider`, `InsertSlotWidget`, `TogglePadButton`, `TransportButton`, and `ChannelFileWell`.
+  * `engine/transport.py` — Background disk read-ahead playback (`PrefetchChannelReaders`), channel handle lifecycle, `TailTracker`, and C99-accelerated mono input metering (`compute_input_meters()`).
+* **`ui/`** (re-exported via **`ui_widgets.py`**) — Modular HiDPI `QPainter` DAW controls (`ui/common.py`, `ui/meters.py`, `ui/faders.py`, `ui/controls.py`, `ui/timeline.py`): `WaveformTimeline`, `ChannelMeter` (resize-cached gradients), `PeakReadout`, `DawFader` + `FaderWithScale`, `PanSlider`, `InsertSlotWidget`, `TogglePadButton`, `TransportButton`, and `ChannelFileWell`.
+* **`window.py`** — Main PySide6 `QMainWindow` DAW console, Audio Device & Buffer Size menu (`QSettings` persisted), PyAudio stream lifecycle, recording recovery dialog, asynchronous non-blocking recording shutdown, `_UiBridge` queued signal dispatcher, and meter/playhead loop.
 * **`fx_dialog_base.py`** — Shared dark-studio `QDialog` base (`EffectDialogBase`) and `FloatSlider` with double-click default reset for all DSP popups.
-* **`Compressor.py` / `Chorus.py` / `Tremolo.py` / `Delay.py` / `MasterLimiter.py`** — Independent headless-importable DSP processors and floating PySide6 parameter dialogs.
+* **`Compressor.py` / `Chorus.py` / `Tremolo.py` / `Delay.py` / `MasterLimiter.py`** — Independent headless-importable DSP processors (including `tanh` soft-clipped Delay feedback saturation above unity) and floating PySide6 parameter dialogs.
+* **`benchmarks/bench_dsp.py`** — Zero-dependency cross-backend CLI benchmark measuring 4-channel full-FX mix latency, windowed-sinc vs. linear resampling throughput, and input metering across C, NumPy, and Pure Python backends.
 
 ---
 
@@ -125,20 +129,22 @@ To prevent audio dropouts and GUI freezes on macOS:
 
 ```text
 .
-├── engine/            # Headless Qt-free audio engine (channel, mixer, exporter, recorder, resampler, tails)
-├── window.py          # Main PySide6 DAW console, transport, recovery UI & async shutdown
-├── ui_widgets.py      # Custom PySide6 QPainter widgets (timeline, meters, faders, transport)
+├── engine/            # Headless Qt-free audio engine (buffers, channel, devices, exporter, mixer, recorder, resampler, tails, transport)
+├── ui/                # Modular PySide6 QPainter widgets (common, meters, faders, controls, timeline)
+├── ui_widgets.py      # Backward-compatible facade re-exporting ui/*
+├── window.py          # Main PySide6 DAW console, Audio menu, transport, recovery UI & async shutdown
 ├── fx_dialog_base.py  # Shared PySide6 parameter dialog & FloatSlider for DSP effects
 ├── Compressor.py      # Per-channel dynamic range compressor & PySide6 dialog
 ├── Chorus.py          # Per-channel interpolated delay-line chorus & PySide6 dialog
 ├── Tremolo.py         # Per-channel continuous-phase LFO tremolo & PySide6 dialog
-├── Delay.py           # Per-channel ring-buffer delay with tail ring-out & PySide6 dialog
+├── Delay.py           # Per-channel ring-buffer delay with tanh feedback saturation & tail ring-out
 ├── MasterLimiter.py   # Stereo-linked zero-latency Master Bus brickwall limiter
 ├── dsp_accel.c        # Shared C99 DSP kernels (compiled to .dylib for desktop & .wasm for web)
 ├── dsp_accel.py       # 3-tier desktop DSP loader (C -> NumPy -> Pure Python)
 ├── wav_io.py          # Universal stdlib WAV reader/writer + float32 checkpoint & crash-repair helpers
 ├── themes.py          # Studio Dark (Qt 6) & Classic Blue (v1.3) theme definitions
-├── tests/             # Automated unit, DSP parity, WAV I/O, bounce & recording recovery test suite
+├── benchmarks/        # Cross-backend DSP throughput & latency CLI benchmark (bench_dsp.py)
+├── tests/             # Automated unit, DSP parity, WAV I/O, bounce, prefetch & recovery test suite
 ├── web/               # Static WASM + AudioWorklet interactive web demo (GitHub Pages)
 ├── requirements.txt   # Python dependencies (PySide6-Essentials, pyaudio)
 └── Mini-DAW.spec      # PyInstaller macOS .app bundle specification
