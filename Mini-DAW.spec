@@ -131,8 +131,8 @@ app = BUNDLE(
     info_plist={
         "CFBundleName": "Mini-DAW",
         "CFBundleDisplayName": "Mini-DAW",
-        "CFBundleShortVersionString": "2.2.0",
-        "CFBundleVersion": "2.2.0",
+        "CFBundleShortVersionString": "2.2.1",
+        "CFBundleVersion": "2.2.1",
         "LSMinimumSystemVersion": "13.0",
         "NSHighResolutionCapable": True,
         "NSMicrophoneUsageDescription": "Mini-DAW needs microphone access to record audio tracks.",

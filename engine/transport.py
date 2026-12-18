@@ -149,19 +149,26 @@ def read_channel_chunks(readers, n_frames):
 class PrefetchChannelReaders:
     """Background read-ahead buffer decoupling disk WAV reads from the real-time audio loop."""
 
-    def __init__(self, readers, chunk_frames, prefetch_blocks=8):
+    def __init__(self, readers, chunk_frames, prefetch_blocks=8, stop_event=None):
         self._readers = list(readers)
         self._chunk_frames = max(1, int(chunk_frames))
         self._queue = queue.Queue(maxsize=max(2, int(prefetch_blocks)))
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._ext_stop_event = stop_event
         self._wake_event = threading.Event()
         self._gen = 0
+        self._read_eof_gen = -1
         self._error = None
         self._thread = threading.Thread(
             target=self._producer_loop, name="MixerDiskPrefetch", daemon=True
         )
         self._thread.start()
+
+    def _is_stopped(self):
+        return self._stop_event.is_set() or (
+            self._ext_stop_event is not None and self._ext_stop_event.is_set()
+        )
 
     def _drain_queue_nowait(self):
         while True:
@@ -172,7 +179,7 @@ class PrefetchChannelReaders:
 
     def _producer_loop(self):
         eof_gen = -1
-        while not self._stop_event.is_set():
+        while not self._is_stopped():
             with self._lock:
                 gen = self._gen
                 if eof_gen == gen:
@@ -195,7 +202,7 @@ class PrefetchChannelReaders:
                 continue
 
             item = (gen, chunks, any_data)
-            while not self._stop_event.is_set():
+            while not self._is_stopped():
                 if self._gen != gen:
                     break
                 try:
@@ -209,23 +216,30 @@ class PrefetchChannelReaders:
         while True:
             if self._error is not None:
                 raise self._error
+            if self._is_stopped():
+                return [[] for _ in range(len(self._readers))], False
             target_gen = self._gen
+            if self._read_eof_gen == target_gen:
+                return [[] for _ in range(len(self._readers))], False
             try:
                 gen, chunks, any_data = self._queue.get(timeout=0.05)
             except queue.Empty:
                 if self._error is not None:
                     raise self._error
-                if self._stop_event.is_set() or not self._thread.is_alive():
+                if self._is_stopped() or not self._thread.is_alive():
                     return [[] for _ in range(len(self._readers))], False
                 continue
             if gen != target_gen:
                 continue
+            if not any_data:
+                self._read_eof_gen = gen
             return chunks, any_data
 
     def seek(self, target_sec):
         """Seek all readers atomically and flush stale prefetched blocks."""
         with self._lock:
             self._gen += 1
+            self._read_eof_gen = -1
             for rdr in self._readers:
                 if rdr is not None:
                     rdr.seek(target_sec)

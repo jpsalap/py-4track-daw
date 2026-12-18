@@ -5,7 +5,9 @@ import math
 import os
 import sys
 import tempfile
+import threading
 import unittest
+from unittest import mock
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
@@ -13,6 +15,7 @@ if ROOT_DIR not in sys.path:
 
 import dsp_accel
 import engine
+import window as daw_window
 from wav_io import open_wav_read, open_wav_write
 
 
@@ -435,6 +438,355 @@ class TestDevicesAndTransport(unittest.TestCase):
         # Must soft-saturate smoothly between 1.0 and 1.5 (never exceeding 1.5)
         self.assertGreater(peak, 1.15)
         self.assertLess(peak, 1.5)
+
+
+class _FakeAudioStream:
+    """In-memory PyAudio stream stand-in for headless playback & overdub integration tests."""
+
+    def __init__(self, on_write=None, read_blocks=None, on_read_done=None):
+        self.written = []
+        self._on_write = on_write
+        self._read_blocks = list(read_blocks) if read_blocks is not None else []
+        self._read_idx = 0
+        self._on_read_done = on_read_done
+        self.closed = False
+
+    def write(self, data):
+        self.written.append(data)
+        if self._on_write is not None:
+            self._on_write(len(self.written), data)
+
+    def read(self, n_frames, exception_on_overflow=False):
+        if self._read_idx < len(self._read_blocks):
+            blk = self._read_blocks[self._read_idx]
+            self._read_idx += 1
+            if self._read_idx >= len(self._read_blocks) and self._on_read_done is not None:
+                self._on_read_done()
+            return blk
+        if self._on_read_done is not None:
+            self._on_read_done()
+        return b"\x00" * (n_frames * 2)
+
+    def stop_stream(self):
+        pass
+
+    def start_stream(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+class _FakeWorkerPyAudioModule:
+    paFloat32 = 1
+    paInt16 = 8
+
+    def __init__(self, out_stream=None, in_stream=None):
+        self._out_stream = out_stream
+        self._in_stream = in_stream
+
+    def PyAudio(self):
+        out_s = self._out_stream
+        in_s = self._in_stream
+
+        class _PA:
+            def get_device_count(self):
+                return 0
+
+            def open(self, **kwargs):
+                if kwargs.get("input"):
+                    return in_s
+                return out_s
+
+            def terminate(self):
+                pass
+
+        return _PA()
+
+
+class _DummyTimeline:
+    def set_position(self, _sec):
+        pass
+
+    def update_live_recording(self, *_args, **_kwargs):
+        pass
+
+
+class _DummyWell:
+    class _Btn:
+        def setToolTip(self, _tip):
+            pass
+
+    def __init__(self):
+        self.file_btn = self._Btn()
+
+    def set_file_text(self, _txt):
+        pass
+
+    def set_meta_text(self, _txt):
+        pass
+
+
+def _make_headless_window(buffer_size=1024, rate=48000):
+    """Build a minimal Window instance without PySide6 for worker integration testing."""
+    win = daw_window.Window.__new__(daw_window.Window)
+    win.buffer = buffer_size
+    win.rate = rate
+    win.bitdepth = 16
+    win.rec_bitdepth = 16
+    win.rec_sample_format = "pcm"
+    win._input_device_index = None
+    win._output_device_index = None
+    win._input_device_name = ""
+    win._output_device_name = ""
+    win._state_lock = threading.Lock()
+    win._stop_event = threading.Event()
+    win._pause_event = threading.Event()
+    win._pause_event.set()
+    win._transport_gen = 1
+    win.playing = True
+    win.paused = False
+    win.recording = False
+    win.bouncing = False
+    win._closing = False
+    win._meter_lock = threading.Lock()
+    win._channel_peaks = [0.0] * 4
+    win._master_peaks = [0.0, 0.0]
+    win._channel_true_peaks = [0.0] * 4
+    win._master_true_peaks = [0.0, 0.0]
+    win._master_lock = threading.Lock()
+    win._master_volume = 1.0
+    win._master_limiter_enabled = False
+    win._seek_lock = threading.Lock()
+    win._session_duration_sec = 0.0
+    win._playhead_sec = 0.0
+    win._pending_seek_sec = None
+    win._rec_wave_lock = threading.Lock()
+    win._rec_wave_armed = []
+    win._rec_wave_peaks = []
+    win._rec_wave_stride = 1
+    win._rec_wave_accum = 0.0
+    win._rec_wave_count = 0
+    win._rec_wave_elapsed = 0.0
+    win._rec_wave_active = False
+    win.channel_states = [engine.ChannelState(i + 1) for i in range(4)]
+    win.timeline = _DummyTimeline()
+    win._ch_widgets = [{"file_well": _DummyWell()} for _ in range(4)]
+    win._statuses = []
+    win._errors = []
+    win._ui_call = lambda fn, *args, **kwargs: None
+    win._set_status = lambda txt: win._statuses.append(txt)
+    win._show_error = lambda title, msg: win._errors.append((title, msg))
+    win._show_recording_recovery_dialog = lambda path, reason: win._errors.append(("recovery", reason))
+    win._update_session_duration = lambda: None
+    win._load_channel_waveform_async = lambda idx, path: None
+    win._set_play_lit = lambda _lit: None
+    win._set_pause_lit = lambda _lit: None
+    win._set_rec_lit = lambda _lit: None
+    return win
+
+
+class TestPlaybackAndOverdubIntegration(unittest.TestCase):
+    def _write_final_impulse_wav(self, path, sr=48000, nframes=4800):
+        samples = [0] * nframes
+        samples[-1] = 28000
+        with open_wav_write(path, 1, sr, 16, "pcm") as wf:
+            wf.writeframes(array.array("h", samples).tobytes())
+
+    def test_playback_finishes_with_delay_tail(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wav_path = os.path.join(tmpdir, "impulse.wav")
+            self._write_final_impulse_wav(wav_path, sr=48000, nframes=4800)
+
+            win = _make_headless_window(buffer_size=1024, rate=48000)
+            win.channel_states[0].set_filepath(wav_path)
+            win.channel_states[0].delay.set_params(delay_ms=100.0, feedback=0.45, mix=0.5)
+            win.channel_states[0].set_effect_enabled("delay", True)
+
+            out_stream = _FakeAudioStream()
+            fake_pa = _FakeWorkerPyAudioModule(out_stream=out_stream)
+
+            with mock.patch.object(daw_window, "pyaudio", fake_pa):
+                t = threading.Thread(target=win._play_worker, args=(1,), daemon=True)
+                t.start()
+                t.join(timeout=5.0)
+                self.assertFalse(t.is_alive(), "Playback hung during Delay effect tail")
+
+            self.assertEqual(win._errors, [])
+            # 4800 frames = 5 dry blocks; feedback delay tail must produce many more blocks and finish
+            self.assertGreater(len(out_stream.written), 12)
+            self.assertIn("Playback finished", win._statuses)
+
+            # Verify echo energy appears in tail blocks beyond the 5 dry source blocks
+            tail_bytes = b"".join(out_stream.written[5:])
+            tail_f32 = array.array("f")
+            tail_f32.frombytes(tail_bytes)
+            self.assertGreater(max(abs(v) for v in tail_f32), 0.1)
+
+    def test_playback_finishes_with_chorus_tail(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wav_path = os.path.join(tmpdir, "impulse.wav")
+            self._write_final_impulse_wav(wav_path, sr=48000, nframes=4800)
+
+            win = _make_headless_window(buffer_size=1024, rate=48000)
+            win.channel_states[0].set_filepath(wav_path)
+            win.channel_states[0].chorus.set_params(rate=1.0, depth_ms=5.0, base_delay_ms=15.0, mix=1.0)
+            win.channel_states[0].set_effect_enabled("chorus", True)
+
+            out_stream = _FakeAudioStream()
+            fake_pa = _FakeWorkerPyAudioModule(out_stream=out_stream)
+
+            with mock.patch.object(daw_window, "pyaudio", fake_pa):
+                t = threading.Thread(target=win._play_worker, args=(1,), daemon=True)
+                t.start()
+                t.join(timeout=5.0)
+                self.assertFalse(t.is_alive(), "Playback hung during Chorus effect tail")
+
+            self.assertEqual(win._errors, [])
+            self.assertGreater(len(out_stream.written), 5)
+            tail_bytes = b"".join(out_stream.written[5:])
+            tail_f32 = array.array("f")
+            tail_f32.frombytes(tail_bytes)
+            self.assertGreater(max(abs(v) for v in tail_f32), 0.1)
+
+    def test_stop_interrupts_blocked_prefetch(self):
+        release_disk = threading.Event()
+
+        class _BlockedReader:
+            def read(self, _n):
+                release_disk.wait(timeout=5.0)
+                return []
+
+            def seek(self, _sec):
+                pass
+
+        stop_ev = threading.Event()
+        prefetch = engine.PrefetchChannelReaders(
+            [_BlockedReader()], 512, prefetch_blocks=2, stop_event=stop_ev
+        )
+        result = []
+
+        def _consumer():
+            result.append(prefetch.read())
+
+        try:
+            t = threading.Thread(target=_consumer, daemon=True)
+            t.start()
+            stop_ev.set()
+            t.join(timeout=1.0)
+            self.assertFalse(t.is_alive(), "PrefetchChannelReaders.read() did not unblock on stop_event")
+            self.assertEqual(result, [([[]], False)])
+        finally:
+            release_disk.set()
+            prefetch.close()
+
+        # Also confirm repeated reads after EOF never block
+        class _OneBlockReader:
+            def __init__(self):
+                self.done = False
+
+            def read(self, _n):
+                if self.done:
+                    return []
+                self.done = True
+                return [0.25] * 64
+
+            def seek(self, _sec):
+                self.done = False
+
+        prefetch2 = engine.PrefetchChannelReaders([_OneBlockReader()], 64, prefetch_blocks=2)
+        try:
+            c1, any1 = prefetch2.read()
+            self.assertTrue(any1)
+            self.assertEqual(len(c1[0]), 64)
+            _c2, any2 = prefetch2.read()
+            self.assertFalse(any2)
+            # Second and third EOF reads must return immediately without hanging
+            _c3, any3 = prefetch2.read()
+            _c4, any4 = prefetch2.read()
+            self.assertFalse(any3)
+            self.assertFalse(any4)
+        finally:
+            prefetch2.close()
+
+    def test_seek_during_effect_tail(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wav_path = os.path.join(tmpdir, "impulse.wav")
+            self._write_final_impulse_wav(wav_path, sr=48000, nframes=4800)
+
+            win = _make_headless_window(buffer_size=1024, rate=48000)
+            win.channel_states[0].set_filepath(wav_path)
+            win.channel_states[0].delay.set_params(delay_ms=100.0, feedback=0.45, mix=0.5)
+            win.channel_states[0].set_effect_enabled("delay", True)
+
+            did_seek = {"done": False}
+
+            def _on_write(block_num, _data):
+                # Trigger a seek back to 0.0 once playback is well inside the delay tail
+                if block_num == 8 and not did_seek["done"]:
+                    did_seek["done"] = True
+                    with win._seek_lock:
+                        win._pending_seek_sec = 0.0
+
+            out_stream = _FakeAudioStream(on_write=_on_write)
+            fake_pa = _FakeWorkerPyAudioModule(out_stream=out_stream)
+
+            with mock.patch.object(daw_window, "pyaudio", fake_pa):
+                t = threading.Thread(target=win._play_worker, args=(1,), daemon=True)
+                t.start()
+                t.join(timeout=5.0)
+                self.assertFalse(t.is_alive(), "Playback hung after seeking during Delay effect tail")
+
+            self.assertTrue(did_seek["done"])
+            self.assertEqual(win._errors, [])
+            # Must have played at least 8 blocks before seek + 5 dry blocks + tail after seek
+            self.assertGreater(len(out_stream.written), 20)
+            self.assertIn("Playback finished", win._statuses)
+
+    def test_overdub_output_failure_does_not_interrupt_recording(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            backing_path = os.path.join(tmpdir, "backing.wav")
+            backing_pcm = array.array(
+                "h", [int(round(12000.0 * math.sin(2.0 * math.pi * 440.0 * i / 48000.0))) for i in range(16384)]
+            ).tobytes()
+            with open_wav_write(backing_path, 1, 48000, 16, "pcm") as wf:
+                wf.writeframes(backing_pcm)
+
+            win = _make_headless_window(buffer_size=1024, rate=48000)
+            win.recording = True
+            win.channel_states[1].set_filepath(backing_path)
+
+            # 10 microphone capture blocks = 10,240 frames
+            mic_block = array.array("h", [4000] * 1024).tobytes()
+            mic_blocks = [mic_block] * 10
+
+            def _fail_monitor_on_block_2(block_num, _data):
+                if block_num >= 2:
+                    raise OSError("Simulated headphone output disconnect")
+
+            in_stream = _FakeAudioStream(
+                read_blocks=mic_blocks, on_read_done=lambda: win._stop_event.set()
+            )
+            out_stream = _FakeAudioStream(on_write=_fail_monitor_on_block_2)
+            fake_pa = _FakeWorkerPyAudioModule(out_stream=out_stream, in_stream=in_stream)
+
+            with mock.patch.object(daw_window, "pyaudio", fake_pa), mock.patch.object(
+                daw_window, "BASE_DIR", tmpdir
+            ):
+                t = threading.Thread(
+                    target=win._rec_worker, args=([0], "take_resilient", 16, "pcm", 1), daemon=True
+                )
+                t.start()
+                t.join(timeout=10.0)
+                self.assertFalse(t.is_alive(), "Recording worker hung after overdub output failure")
+
+            self.assertEqual(win._errors, [])
+            self.assertIn("Monitoring unavailable — recording continues", win._statuses)
+            saved_path = win.channel_states[0].get_filepath()
+            self.assertIsNotNone(saved_path)
+            self.assertTrue(os.path.exists(saved_path))
+            with open_wav_read(saved_path) as wf:
+                self.assertEqual(wf.getnframes(), 10240)
 
 
 if __name__ == "__main__":

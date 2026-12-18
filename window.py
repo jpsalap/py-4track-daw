@@ -2300,7 +2300,7 @@ class Window:
                 pa, session_rate
             )
             readers = build_channel_readers(wav_handles, session_rate)
-            prefetch = PrefetchChannelReaders(readers, self.buffer)
+            prefetch = PrefetchChannelReaders(readers, self.buffer, stop_event=self._stop_event)
             tail = TailTracker()
             buffer_pool = MixBufferPool(self.buffer)
             gain_smoother = MixGainSmoother()
@@ -2372,7 +2372,13 @@ class Window:
                     self._set_status(f"Playing {format_timecode(elapsed)}")
                     last_ui_update = time.monotonic()
 
-                chunks, any_data = prefetch.read()
+                if tail.in_tail:
+                    chunks = [[] for _ in readers]
+                    any_data = False
+                else:
+                    chunks, any_data = prefetch.read()
+                    if self._stop_event.is_set():
+                        break
                 snapshots = [ch.snapshot() for ch in self.channel_states]
                 master_gain = self._get_master_volume()
 
@@ -2609,6 +2615,7 @@ class Window:
 
             frames_recorded = 0
             od_frames_written = 0
+            monitor_lost = False
             last_ui_update = 0.0
             overdub_tail = TailTracker()
             buffer_pool = MixBufferPool(self.buffer)
@@ -2697,16 +2704,36 @@ class Window:
                             gain_smoother=overdub_smoother,
                         )
                         if pcm_bytes:
-                            out_stream.write(pcm_bytes)
-                            od_frame_bytes = 8 if overdub_out_fmt == "float32" else 4
-                            block_frames = len(pcm_bytes) // od_frame_bytes
-                            od_frames_written += block_frames
-                            if overdub_tail.should_stop_after_block(
-                                master_true_peaks[0], master_true_peaks[1], block_frames
-                            ):
-                                close_overdub = True
+                            try:
+                                out_stream.write(pcm_bytes)
+                            except OSError as mon_exc:
+                                print(f"Overdub monitor failed, continuing recording: {mon_exc}")
+                                try:
+                                    out_stream.stop_stream()
+                                    out_stream.close()
+                                except Exception:
+                                    pass
+                                out_stream = None
+                                monitor_lost = True
+                                for i in range(4):
+                                    chunk_levels[i] = 0.0
+                                    chunk_true_peaks[i] = 0.0
+                                master_levels[0] = 0.0
+                                master_levels[1] = 0.0
+                                master_true_peaks[0] = 0.0
+                                master_true_peaks[1] = 0.0
+                                self._set_status("Monitoring unavailable — recording continues")
+                                last_ui_update = time.monotonic()
+                            else:
+                                od_frame_bytes = 8 if overdub_out_fmt == "float32" else 4
+                                block_frames = len(pcm_bytes) // od_frame_bytes
+                                od_frames_written += block_frames
+                                if overdub_tail.should_stop_after_block(
+                                    master_true_peaks[0], master_true_peaks[1], block_frames
+                                ):
+                                    close_overdub = True
 
-                    if close_overdub:
+                    if close_overdub and out_stream is not None:
                         try:
                             out_stream.stop_stream()
                             out_stream.close()
@@ -2746,7 +2773,8 @@ class Window:
                 now = time.monotonic()
                 if now - last_ui_update >= 0.25:
                     elapsed = int(frames_recorded / float(session_rate))
-                    self._set_status(f"Recording {format_timecode(elapsed)}")
+                    suffix = " (monitor off)" if monitor_lost else ""
+                    self._set_status(f"Recording {format_timecode(elapsed)}{suffix}")
                     last_ui_update = now
 
             if frames_recorded == 0:
