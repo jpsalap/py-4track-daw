@@ -13,15 +13,15 @@ A desktop 4-track multitrack recorder, real-time DSP mixer, and DAW-style arrang
 
 ## Architecture Evolution
 
-| Subsystem | 2019 Baseline | 2026 PySide6 / Qt 6 Architecture (`v2.0`) |
+| Subsystem | 2019 Baseline | 2026 PySide6 / Qt 6 Architecture (`v2.2`) |
 | :--- | :--- | :--- |
-| **GUI Framework** | Legacy Tkinter with PNG buttons & macOS Aqua workarounds | **PySide6 (Qt 6)** with switchable **Studio Dark** & **Classic Blue (v1.3)** themes (`themes.py`), Retina/HiDPI `QPainter` custom widgets, native menu bar, and resizable `QSplitter` layout |
-| **DSP Effects** | Incomplete, copy-pasted stubs with broken popups | Independent, thread-safe per-channel DSP processors (`Compressor`, `Chorus`, `Tremolo`, `Delay`) + stereo-linked `MasterLimiterProcessor` (`-0.3 dBFS`), with floating `QDialog` editors (`EffectDialogBase`) |
-| **DSP Acceleration** | Pure-Python sample loops only | Optional native `-O3` C DSP library (`dsp_accel.c` → `libminidaw_dsp.dylib`) via stdlib `ctypes` + 4-core parallel offline FX, with automatic bit-exact pure-Python fallback |
-| **Audio I/O & Output** | Legacy Python `<3.9` calls and rigid WAV assumptions | 64-bit float internal summing, stdlib universal `wav_io.py` (8/16/24/32-bit PCM & 32/64-bit IEEE Float WAV), `paFloat32` live output with automatic `paInt16` fallback, and selectable `16-bit` / `24-bit` / `32i` / `32f` (unclipped) bounce with 1-LSB TPDF dithering |
-| **Concurrency** | Blocking transport calls and unsafe shared state | Lock-protected `ChannelState` snapshots, `threading.Event` cancellation, background offline `bounce()`, and queued Qt `Signal` UI marshaling (`_UiBridge`) |
-| **Transport & Overdub** | Unreliable stop/playback state and incomplete recording | Glitch-free Pause/Resume, Spacebar / Cmd shortcuts, synchronized multithreaded `_rec_worker` overdubbing, and live recording waveform overlay |
-| **UI & Visualization** | Basic sliders and no visual feedback | Custom-painted hardware & classic DAW faders with dynamic dB scales, bipolar pan sliders, 30 FPS anti-aliased VU + peak-hold dBFS meters, and a zoomable (`1×`–`50×`) 4-track Peak + RMS Arrange View with drag-and-drop and pinch zoom |
+| **GUI Framework** | Legacy Tkinter with PNG buttons & macOS Aqua workarounds | **PySide6 (Qt 6)** with modular `ui/` widgets, switchable **Studio Dark** & **Classic Blue (v1.3)** themes (`themes.py`), Retina/HiDPI `QPainter` rendering, Audio Device/Buffer menu, and resizable `QSplitter` layout |
+| **DSP Effects** | Incomplete, copy-pasted stubs with broken popups | Independent, thread-safe per-channel DSP processors (`Compressor`, `Chorus`, `Tremolo`, `Delay` with `tanh` feedback saturation) + stereo-linked `MasterLimiterProcessor` (`-0.3 dBFS`), with floating `QDialog` editors (`EffectDialogBase`) |
+| **DSP Acceleration** | Pure-Python sample loops only | Universal `x86_64+arm64` `-O3` C99 DSP library (`dsp_accel.c` → `libminidaw_dsp.dylib`) via stdlib `ctypes` + 4-core parallel offline FX, with automatic NumPy & pure-Python fallbacks |
+| **Audio I/O & Resampling** | Legacy Python `<3.9` calls and rigid WAV assumptions | 64-bit float internal summing, stdlib universal `wav_io.py` (8/16/24/32-bit PCM & 32/64-bit IEEE Float WAV), Blackman-windowed sinc resampling, `paFloat32`/`paInt16` output, selectable `128`–`1024`-frame buffers, and atomic `16`/`24`/`32i`/`32f` bounce with 1-LSB TPDF dithering |
+| **Concurrency & Recording** | Blocking transport calls and unsafe shared state | Lock-protected `ChannelState` snapshots, background disk read-ahead (`PrefetchChannelReaders`), bounded-queue streaming WAV recorder with float32 checkpointing & crash recovery, zipper-free gain/pan smoothing, and queued Qt `Signal` UI marshaling (`_UiBridge`) |
+| **Transport & Overdub** | Unreliable stop/playback state and incomplete recording | Glitch-free Pause/Resume, Spacebar / Cmd shortcuts, synchronized multithreaded `_rec_worker` overdubbing with sample-rate fallback, and live recording waveform overlay |
+| **UI & Visualization** | Basic sliders and no visual feedback | Custom-painted hardware & classic DAW faders with dynamic dB scales, bipolar pan sliders, 30 FPS resize-cached VU + peak-hold dBFS meters, and a zoomable (`1×`–`50×`) 4-track Peak + RMS Arrange View with drag-and-drop and pinch zoom |
 
 ---
 
@@ -30,32 +30,30 @@ A desktop 4-track multitrack recorder, real-time DSP mixer, and DAW-style arrang
 Each of the four channels processes audio through a deterministic real-time signal chain shared across **live playback**, **overdub monitoring**, and **offline bounce**:
 
 ```text
-[WAV Track / Mic Input]
-         │
-         ▼
-   ┌────────────┐
-   │ Compressor │  Threshold, Ratio, Attack, Release, Makeup Gain
-   └─────┬──────┘
-         ▼
-   ┌────────────┐
-   │   Chorus   │  LFO Rate, Depth, Base Delay, Dry/Wet Mix (Linear Interpolation)
-   └─────┬──────┘
-         ▼
-   ┌────────────┐
-   │  Tremolo   │  Continuous-Phase LFO Rate & Modulation Depth
-   └─────┬──────┘
-         ▼
-   ┌────────────┐
-   │   Delay    │  Ring-Buffer Delay Time, Feedback, Dry/Wet Mix, Tail Ring-Out
-   └─────┬──────┘
-         ▼
-  [Polarity Invert (Ø)] ──▶ [Mute / Solo] ──▶ [dB Fader (+6.0 to -∞ dB)]
-                                                        │
-                                                        ▼
-                                             [Constant-Power Pan]
-                                                        │
-                                                        ▼
-                       [Master Bus Gain] ──▶ [Hard Clipping] ──▶ [Stereo Output / Bounce WAV]
+[WAV Track / Disk Prefetch] ──▶ [Blackman Windowed-Sinc Resampler]
+                                              │
+                                              ▼
+                                      ┌────────────┐
+                                      │ Compressor │  Threshold, Ratio, Attack, Release, Makeup Gain
+                                      └─────┬──────┘
+                                            ▼
+                                      ┌────────────┐
+                                      │   Chorus   │  LFO Rate, Depth, Base Delay, Dry/Wet Mix (Linear Interp)
+                                      └─────┬──────┘
+                                            ▼
+                                      ┌────────────┐
+                                      │  Tremolo   │  Continuous-Phase LFO Rate & Modulation Depth
+                                      └─────┬──────┘
+                                            ▼
+                                      ┌────────────┐
+                                      │   Delay    │  Ring-Buffer Delay, tanh Feedback Saturation, Tail Ring-Out
+                                      └─────┬──────┘
+                                            ▼
+             [Polarity (Ø) · Mute/Solo · dB Fader (+6 to -∞ dB) · Constant-Power Pan]
+                             (10 ms zipper-free gain/pan ramp on live audio)
+                                            │
+                                            ▼
+     [Master Bus Gain] ──▶ [Master Limiter (-0.3 dBFS)] ──▶ [TPDF Dither / Float32] ──▶ [Output / Atomic WAV]
 ```
 
 ### Module Breakdown
@@ -92,6 +90,17 @@ To explore how real-time audio engines eliminate Python interpreter overhead whi
 | **Output Parity vs. Pure Python** | Reference | **`0 LSB`** (bit-exact) | **`0 LSB`** (bit-exact) |
 | **Extra Dependencies / `.app` Size Overhead** | None (0 KB) | Optional `numpy` (excluded from `.app`) | **~52 KB** (`.dylib`, stdlib `ctypes`) |
 
+### Real-Time Block Latency Benchmark (`v2.2`, `benchmarks/bench_dsp.py`)
+
+Measured at 48 kHz with all 4 channels running all 4 inserts (16 active FX) + Master Limiter + `MixBufferPool` + `MixGainSmoother`:
+
+| Buffer Size | Backend | Mix Time / Block | Real-Time Headroom | CPU Budget | Sinc 44.1→48 kHz | Mono Float32 Meter |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **`1024` frames** (`21.33 ms`) | **Native C (Tier 1)** | **`808.6 µs`** | **`26.4× RT`** | **`3.79%`** | **`76.4× RT`** | **`3.50 µs`** |
+| **`1024` frames** (`21.33 ms`) | Pure Python (Tier 3) | `8770.1 µs` | `2.4× RT` | `41.11%` | `2.2× RT` | `169.89 µs` |
+| **`128` frames** (`2.67 ms`) | **Native C (Tier 1)** | **`270.5 µs`** | **`9.9× RT`** | **`10.14%`** | **`91.9× RT`** | **`2.98 µs`** |
+| **`128` frames** (`2.67 ms`) | Pure Python (Tier 3) | `978.9 µs` | `2.7× RT` | `36.71%` | `2.0× RT` | `21.25 µs` |
+
 ### Architectural Takeaways
 * **Why NumPy bottlenecks on the Compressor:** Non-recursive effects (`Tremolo`, `Chorus`) and fixed-lag `Delay` (processed in dependency-free blocks of size `≤ delay_samples`) vectorize cleanly into NumPy C ufuncs (77–185× realtime). However, the dynamic range `Compressor` uses a **sample-by-sample asymmetric attack/release envelope follower** (`if |x[i]| > env: ... else: ...`), whose per-sample state dependency cannot be vectorized in pure NumPy and falls back to a Python loop — dropping a 3-minute 16-FX bounce from `2.14 s` to `8.57 s`.
 * **3-Tier Automatic Fallback (`C → NumPy → Pure Python`):** `dsp_accel.py` loads the compiled C shared library (`libminidaw_dsp`) first for full speed (**153–698× realtime**) and GIL-free 4-core offline FX via `ThreadPoolExecutor`. When running from source on an OS/architecture without a compiled binary, it automatically falls back to **NumPy** if installed (excluded from `.app` bundles to avoid 30–50 MB overhead), and finally to **Pure Python** with zero external dependencies. The active tier is shown in the `STATUS` header badge (`DSP: C` / `DSP: NumPy` / `DSP: Python`) and can be overridden via `MINIDAW_DSP_BACKEND=c|numpy|python|auto`.
@@ -112,12 +121,12 @@ To prevent audio dropouts and GUI freezes on macOS:
 ## DAW Console, Metering & Arrange View
 
 * **4-Track Waveform Arrange View (`WaveformTimeline`):**
-  * Computes 600-bin dual-layer **Peak + RMS** waveforms in the background with clip title headers and Mute/Solo region dimming.
+  * Computes 2,400-bin dual-layer **Peak + RMS** overview waveforms in the background (with on-demand high-resolution zoomed detail, clip title headers, and Mute/Solo region dimming).
   * Supports **drag-and-drop `.wav`** loading onto any track lane or channel strip file slot.
   * Supports **timeline zoom** (mouse wheel / `+` / `−` / `100%` / `Cmd+0`) with horizontal scrollbar and auto-follow playhead.
   * Draws live crimson waveforms in real time during recording and supports click-and-drag playhead scrubbing while stopped, playing, or paused.
-* **60 FPS VU & True-Peak Metering:**
-  * Every channel strip and the Master Bus L/R meter feature ~300 ms rise/fall VU ballistics, peak-hold indicators, and tabular monospace dBFS readouts with inter-tick peak latching, 2.5 s auto-clear, click-to-clear, and red digital clip alerts (`>= 0.0 dBFS`).
+* **30 FPS VU & True-Peak Metering:**
+  * Every channel strip and the Master Bus L/R meter feature ~300 ms rise/fall VU ballistics, resize-cached gradients, peak-hold indicators, and tabular monospace dBFS readouts with inter-tick peak latching, 2.5 s auto-clear, click-to-clear, and red digital clip alerts (`>= 0.0 dBFS`).
 * **Console Ergonomics:**
   * Unified DAW insert slots with LED bypass toggles and `⚙` parameter dialogs.
   * Color-coded channel switches (`S Solo`, `M Mute`, `Ø Phase`, `● Rec` with synchronized arming flash and solid-red record state).
@@ -175,4 +184,20 @@ pip install -r requirements.txt
 
 # Launch Mini-DAW
 python3 window.py
+```
+
+### Running Automated Tests & Benchmarks
+
+The headless audio engine, WAV I/O, bounce, prefetch, resampler, and recording-recovery test suite (37 tests) runs with only the Python standard library (no PySide6 or PyAudio required):
+
+```bash
+# Run full test suite on Native C backend
+MINIDAW_DSP_BACKEND=c python3 -m unittest discover -s tests -v
+
+# Run full test suite on Pure Python fallback
+MINIDAW_DSP_BACKEND=python python3 -m unittest discover -s tests -v
+
+# Run cross-backend DSP latency & resampling benchmark (1024 or 128 frames)
+python3 benchmarks/bench_dsp.py --buffer 1024
+python3 benchmarks/bench_dsp.py --buffer 128
 ```
