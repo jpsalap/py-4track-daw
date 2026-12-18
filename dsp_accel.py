@@ -241,10 +241,31 @@ def _load_library():
             except AttributeError:
                 has_limiter = False
 
-            return lib, has_float_io, has_limiter
+            has_input_meter = False
+            try:
+                lib.dsp_meter_f32_mono.argtypes = [
+                    ctypes.c_char_p,
+                    ctypes.c_size_t,
+                    _c_double_p,
+                    _c_double_p,
+                ]
+                lib.dsp_meter_f32_mono.restype = None
+
+                lib.dsp_meter_i16_mono.argtypes = [
+                    ctypes.c_char_p,
+                    ctypes.c_size_t,
+                    _c_double_p,
+                    _c_double_p,
+                ]
+                lib.dsp_meter_i16_mono.restype = None
+                has_input_meter = True
+            except AttributeError:
+                has_input_meter = False
+
+            return lib, has_float_io, has_limiter, has_input_meter
         except (OSError, AttributeError):
             continue
-    return None, False, False
+    return None, False, False, False
 
 
 def _init_backend():
@@ -253,12 +274,13 @@ def _init_backend():
         pref = "auto"
 
     if pref in ("auto", "c"):
-        lib, has_float_io, has_limiter = _load_library()
+        lib, has_float_io, has_limiter, has_input_meter = _load_library()
         if lib is not None:
             return (
                 lib,
                 has_float_io,
                 has_limiter,
+                has_input_meter,
                 None,
                 "C",
                 "Native C DSP accelerator (libminidaw_dsp)",
@@ -272,6 +294,7 @@ def _init_backend():
                 None,
                 False,
                 False,
+                False,
                 _np,
                 "NumPy",
                 f"NumPy {getattr(_np, '__version__', '')} vectorized DSP fallback (native C library unavailable)".strip(),
@@ -283,13 +306,14 @@ def _init_backend():
         None,
         False,
         False,
+        False,
         None,
         "Python",
         "Pure-Python DSP fallback (native C library and NumPy unavailable)",
     )
 
 
-LIB, HAS_FLOAT_IO, HAS_LIMITER, NP, BACKEND, BACKEND_DETAIL = _init_backend()
+LIB, HAS_FLOAT_IO, HAS_LIMITER, HAS_INPUT_METER, NP, BACKEND, BACKEND_DETAIL = _init_backend()
 AVAILABLE = LIB is not None
 USE_NUMPY = (not AVAILABLE) and (NP is not None)
 

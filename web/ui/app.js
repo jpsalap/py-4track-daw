@@ -68,6 +68,7 @@ class MiniDawWebApp {
     this.playheadSec = 0.0;
     this.loop = true;
     this.bouncing = false;
+    this._bounceHideTimer = null;
     this.pickingChannel = 0;
 
     // Peak badge hold latches (2.5 s auto-clear, click to clear)
@@ -138,10 +139,10 @@ class MiniDawWebApp {
   }
 
   _redrawAllCanvases() {
-    if (this.timeline) this.timeline.render();
-    for (const m of this.chMeters) m?.render();
+    if (this.timeline) this.timeline.refreshTheme();
+    for (const m of this.chMeters) m?.refreshTheme();
     for (const f of this.chFaders) f?.render();
-    this.masterMeter?.render();
+    this.masterMeter?.refreshTheme();
     this.masterFader?.render();
   }
 
@@ -695,6 +696,11 @@ class MiniDawWebApp {
     if (this.transportState !== 'playing') return;
     this.audio.pause();
     this.transportState = 'paused';
+    const now = performance.now();
+    for (let i = 0; i < 4; i++) {
+      this.chMeters[i].pushSamples([0], [0], now);
+    }
+    this.masterMeter.pushSamples([0, 0], [0, 0], now);
     this._updateTransportButtons();
     this._setStatus(`Paused ${formatTimecode(this.playheadSec)}`);
   }
@@ -720,6 +726,11 @@ class MiniDawWebApp {
   _handlePlaybackEnded() {
     this.transportState = 'stopped';
     this.playheadSec = 0;
+    const now = performance.now();
+    for (let i = 0; i < 4; i++) {
+      this.chMeters[i].pushSamples([0], [0], now);
+    }
+    this.masterMeter.pushSamples([0, 0], [0, 0], now);
     this._updateTransportButtons();
     this.timeline.setPlayhead(0, false);
     document.getElementById('tcCurrent').textContent = '00:00';
@@ -780,7 +791,10 @@ class MiniDawWebApp {
   }
 
   async bounce() {
-    if (this.bouncing) return;
+    if (this.bouncing) {
+      this.audio.cancelBounce();
+      return;
+    }
     if (this.audio.getSessionDuration() <= 0) {
       document.getElementById('bounceStatus').textContent = 'Bounce: load audio first';
       return;
@@ -791,8 +805,16 @@ class MiniDawWebApp {
     const fill = document.getElementById('bounceProgressFill');
     const status = document.getElementById('bounceStatus');
 
+    if (this._bounceHideTimer !== null) {
+      clearTimeout(this._bounceHideTimer);
+      this._bounceHideTimer = null;
+    }
+
+    const defaultBtnLabel = btn.dataset.defaultLabel || btn.textContent;
+    btn.dataset.defaultLabel = defaultBtnLabel;
+
     this.bouncing = true;
-    btn.disabled = true;
+    btn.textContent = 'Cancel Bounce';
     track.classList.add('visible');
     fill.style.width = '5%';
     status.textContent = 'Rendering offline…';
@@ -826,12 +848,17 @@ class MiniDawWebApp {
       const rt = res.elapsedMs > 0 ? (res.durationSec * 1000) / res.elapsedMs : 0;
       status.textContent = `Saved ${filename} (${(res.elapsedMs / 1000).toFixed(2)}s · ${rt.toFixed(0)}× RT · ${res.backend})`;
     } catch (err) {
-      console.error(err);
-      status.textContent = `Bounce failed: ${err.message}`;
+      if (err && err.cancelled) {
+        status.textContent = 'Bounce cancelled';
+      } else {
+        console.error(err);
+        status.textContent = `Bounce failed: ${err.message}`;
+      }
     } finally {
       this.bouncing = false;
-      btn.disabled = false;
-      setTimeout(() => {
+      btn.textContent = defaultBtnLabel;
+      this._bounceHideTimer = setTimeout(() => {
+        this._bounceHideTimer = null;
         track.classList.remove('visible');
         fill.style.width = '0%';
       }, 1500);

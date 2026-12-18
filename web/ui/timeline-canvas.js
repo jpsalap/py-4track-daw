@@ -63,15 +63,62 @@ export class WaveformTimeline {
     this.viewStartSec = 0.0;
     this.hoverTrack = -1;
     this.scrubbing = false;
+    this._lastSeekEmitMs = 0;
+    this._pendingSeekSec = null;
+    this._seekFlushTimer = null;
+    this._pxPeakBuf = new Float32Array(0);
+    this._pxRmsBuf = new Float32Array(0);
+    this._themeColors = null;
 
+    this.refreshTheme(false);
     this._bindEvents();
     this.resize();
     window.addEventListener('resize', () => this.resize());
   }
 
-  _cssVar(name, fallback) {
-    const val = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-    return val || fallback;
+  refreshTheme(redraw = true) {
+    const styles = getComputedStyle(document.documentElement);
+    const get = (name, fallback) => styles.getPropertyValue(name).trim() || fallback;
+    this._themeColors = {
+      canvasBg: get('--tl-canvas-bg', '#0e1822'),
+      rulerBg: get('--tl-ruler-bg', '#162534'),
+      rulerBorder: get('--tl-ruler-border', '#2e4963'),
+      laneEven: get('--tl-lane-even', '#0f1a25'),
+      laneOdd: get('--tl-lane-odd', '#121f2d'),
+      hdrBg: get('--tl-track-hdr-bg', '#192a3b'),
+      hdrBorder: get('--tl-track-hdr-border', '#263d54'),
+      grid: get('--tl-grid', '#172838'),
+      muted: get('--text-muted', '#9cb8d1'),
+      text: get('--text-primary', '#f0f6fc'),
+    };
+    if (redraw) this.render();
+  }
+
+  _emitSeekThrottled(sec, immediate = false) {
+    const now = performance.now();
+    if (immediate || now - this._lastSeekEmitMs >= 40) {
+      if (this._seekFlushTimer !== null) {
+        clearTimeout(this._seekFlushTimer);
+        this._seekFlushTimer = null;
+      }
+      this._pendingSeekSec = null;
+      this._lastSeekEmitMs = now;
+      this.onSeek(sec);
+      return;
+    }
+    this._pendingSeekSec = sec;
+    if (this._seekFlushTimer === null) {
+      const waitMs = Math.max(8, 40 - (now - this._lastSeekEmitMs));
+      this._seekFlushTimer = setTimeout(() => {
+        this._seekFlushTimer = null;
+        if (this._pendingSeekSec !== null) {
+          const target = this._pendingSeekSec;
+          this._pendingSeekSec = null;
+          this._lastSeekEmitMs = performance.now();
+          this.onSeek(target);
+        }
+      }, waitMs);
+    }
   }
 
   resize() {
@@ -166,7 +213,7 @@ export class WaveformTimeline {
       this.canvas.setPointerCapture(e.pointerId);
       const sec = this._xToSec(e.clientX);
       this.playheadSec = sec;
-      this.onSeek(sec);
+      this._emitSeekThrottled(sec, true);
       this.render();
     });
 
@@ -174,13 +221,16 @@ export class WaveformTimeline {
       if (!this.scrubbing) return;
       const sec = this._xToSec(e.clientX);
       this.playheadSec = sec;
-      this.onSeek(sec);
+      this._emitSeekThrottled(sec, false);
       this.render();
     });
 
     const endScrub = (e) => {
       if (!this.scrubbing) return;
       this.scrubbing = false;
+      if (this._pendingSeekSec !== null) {
+        this._emitSeekThrottled(this._pendingSeekSec, true);
+      }
       try {
         this.canvas.releasePointerCapture(e.pointerId);
       } catch {
@@ -258,16 +308,17 @@ export class WaveformTimeline {
     const visSec = this.visibleDuration();
     const startSec = this.viewStartSec;
 
-    const cCanvasBg = this._cssVar('--tl-canvas-bg', '#0e1822');
-    const cRulerBg = this._cssVar('--tl-ruler-bg', '#162534');
-    const cRulerBorder = this._cssVar('--tl-ruler-border', '#2e4963');
-    const cLaneEven = this._cssVar('--tl-lane-even', '#0f1a25');
-    const cLaneOdd = this._cssVar('--tl-lane-odd', '#121f2d');
-    const cHdrBg = this._cssVar('--tl-track-hdr-bg', '#192a3b');
-    const cHdrBorder = this._cssVar('--tl-track-hdr-border', '#263d54');
-    const cGrid = this._cssVar('--tl-grid', '#172838');
-    const cMuted = this._cssVar('--text-muted', '#9cb8d1');
-    const cText = this._cssVar('--text-primary', '#f0f6fc');
+    const tc = this._themeColors;
+    const cCanvasBg = tc.canvasBg;
+    const cRulerBg = tc.rulerBg;
+    const cRulerBorder = tc.rulerBorder;
+    const cLaneEven = tc.laneEven;
+    const cLaneOdd = tc.laneOdd;
+    const cHdrBg = tc.hdrBg;
+    const cHdrBorder = tc.hdrBorder;
+    const cGrid = tc.grid;
+    const cMuted = tc.muted;
+    const cText = tc.text;
 
     // Background
     ctx.fillStyle = cCanvasBg;
@@ -372,27 +423,53 @@ export class WaveformTimeline {
           ctx.fillRect(drawX0, y0 + 2, drawX1 - drawX0, laneH - 4);
           ctx.strokeRect(drawX0 + 0.5, y0 + 2.5, drawX1 - drawX0 - 1, laneH - 5);
 
-          // Waveform Peak + RMS dual layer
+          // Waveform Peak + RMS dual layer (peak-preserving max across bins per pixel)
           const halfAmp = (laneH - 18) * 0.48;
           const bins = tr.peaks.length;
           const pxStart = Math.floor(drawX0);
           const pxEnd = Math.ceil(drawX1);
+          const pxCount = pxEnd - pxStart + 1;
+          if (this._pxPeakBuf.length < pxCount) {
+            this._pxPeakBuf = new Float32Array(pxCount);
+            this._pxRmsBuf = new Float32Array(pxCount);
+          }
+          const peakAmps = this._pxPeakBuf;
+          const rmsAmps = this._pxRmsBuf;
+          const invDurBins = bins / tr.duration;
+          const secPerPx = visSec / plotW;
+          const vZoom = this.vZoom;
+
+          for (let i = 0; i < pxCount; i++) {
+            const px = pxStart + i;
+            const t0 = startSec + (px - plotX) * secPerPx;
+            const t1 = t0 + secPerPx;
+            let b0 = Math.floor(t0 * invDurBins);
+            let b1 = Math.ceil(t1 * invDurBins);
+            if (b0 < 0) b0 = 0;
+            else if (b0 >= bins) b0 = bins - 1;
+            if (b1 <= b0) b1 = b0 + 1;
+            if (b1 > bins) b1 = bins;
+
+            let pkMax = tr.peaks[b0];
+            let rmsMax = tr.rms[b0];
+            for (let b = b0 + 1; b < b1; b++) {
+              if (tr.peaks[b] > pkMax) pkMax = tr.peaks[b];
+              if (tr.rms[b] > rmsMax) rmsMax = tr.rms[b];
+            }
+            peakAmps[i] = Math.min(1.0, pkMax * vZoom) * halfAmp;
+            rmsAmps[i] = Math.min(1.0, rmsMax * vZoom) * halfAmp;
+          }
 
           // Outer Peak polygon
           ctx.fillStyle = `${accent}9e`;
           ctx.beginPath();
-          for (let px = pxStart; px <= pxEnd; px++) {
-            const tSec = startSec + ((px - plotX) / plotW) * visSec;
-            const bIdx = Math.min(bins - 1, Math.max(0, Math.floor((tSec / tr.duration) * bins)));
-            const amp = Math.min(1.0, tr.peaks[bIdx] * this.vZoom) * halfAmp;
-            if (px === pxStart) ctx.moveTo(px, cy - amp);
-            else ctx.lineTo(px, cy - amp);
+          for (let i = 0; i < pxCount; i++) {
+            const px = pxStart + i;
+            if (i === 0) ctx.moveTo(px, cy - peakAmps[i]);
+            else ctx.lineTo(px, cy - peakAmps[i]);
           }
-          for (let px = pxEnd; px >= pxStart; px--) {
-            const tSec = startSec + ((px - plotX) / plotW) * visSec;
-            const bIdx = Math.min(bins - 1, Math.max(0, Math.floor((tSec / tr.duration) * bins)));
-            const amp = Math.min(1.0, tr.peaks[bIdx] * this.vZoom) * halfAmp;
-            ctx.lineTo(px, cy + amp);
+          for (let i = pxCount - 1; i >= 0; i--) {
+            ctx.lineTo(pxStart + i, cy + peakAmps[i]);
           }
           ctx.closePath();
           ctx.fill();
@@ -400,18 +477,13 @@ export class WaveformTimeline {
           // Inner RMS core
           ctx.fillStyle = rmsColor;
           ctx.beginPath();
-          for (let px = pxStart; px <= pxEnd; px++) {
-            const tSec = startSec + ((px - plotX) / plotW) * visSec;
-            const bIdx = Math.min(bins - 1, Math.max(0, Math.floor((tSec / tr.duration) * bins)));
-            const amp = Math.min(1.0, tr.rms[bIdx] * this.vZoom) * halfAmp;
-            if (px === pxStart) ctx.moveTo(px, cy - amp);
-            else ctx.lineTo(px, cy - amp);
+          for (let i = 0; i < pxCount; i++) {
+            const px = pxStart + i;
+            if (i === 0) ctx.moveTo(px, cy - rmsAmps[i]);
+            else ctx.lineTo(px, cy - rmsAmps[i]);
           }
-          for (let px = pxEnd; px >= pxStart; px--) {
-            const tSec = startSec + ((px - plotX) / plotW) * visSec;
-            const bIdx = Math.min(bins - 1, Math.max(0, Math.floor((tSec / tr.duration) * bins)));
-            const amp = Math.min(1.0, tr.rms[bIdx] * this.vZoom) * halfAmp;
-            ctx.lineTo(px, cy + amp);
+          for (let i = pxCount - 1; i >= 0; i--) {
+            ctx.lineTo(pxStart + i, cy + rmsAmps[i]);
           }
           ctx.closePath();
           ctx.fill();

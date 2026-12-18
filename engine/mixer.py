@@ -27,6 +27,8 @@ def mix_stereo_chunk(
     master_limiter=None,
     out_format="pcm",
     clamp_float=True,
+    buffer_pool=None,
+    skip_inaudible_fx=False,
 ):
     """
     Process per-channel mono float chunks through enabled effects, polarity inversion,
@@ -57,7 +59,14 @@ def mix_stereo_chunk(
     any_solo = any(snap.solo for snap in snapshots)
     use_c = _dsp is not None and _dsp.AVAILABLE
     use_np = (not use_c) and (_dsp is not None and _dsp.USE_NUMPY)
-    if use_c:
+    if buffer_pool is not None:
+        master_left, master_right = buffer_pool.get_master_buffers(max_len)
+        if use_c:
+            ml_ptr = _dsp.f64_ptr(master_left)
+            mr_ptr = _dsp.f64_ptr(master_right)
+        elif use_np:
+            np = _dsp.NP
+    elif use_c:
         master_left = _dsp.alloc_f64(max_len)
         master_right = _dsp.alloc_f64(max_len)
         ml_ptr = _dsp.f64_ptr(master_left)
@@ -95,6 +104,10 @@ def mix_stereo_chunk(
 
     prepared = []
     for i, snap in enumerate(snapshots):
+        if skip_inaudible_fx:
+            is_audible = (not snap.mute) and (not any_solo or snap.solo) and snap.volume > 0.0
+            if not is_audible:
+                continue
         chunk = channel_chunks[i]
         if len(chunk) == 0:
             if snap.filepath and (snap.delay_enabled or snap.chorus_enabled):
@@ -235,7 +248,10 @@ def mix_stereo_chunk(
     if out_format == "float32":
         clamp_flag = 1 if clamp_float else 0
         if use_c and getattr(_dsp, "HAS_FLOAT_IO", False):
-            out_f32 = _dsp.alloc_f32(max_len * 2)
+            out_n = max_len * 2
+            out_f32 = (
+                buffer_pool.get_out_f32(out_n) if buffer_pool is not None else _dsp.alloc_f32(out_n)
+            )
             if want_m_vu or want_m_pk:
                 vl_c = ctypes.c_double(0.0)
                 vr_c = ctypes.c_double(0.0)
@@ -274,7 +290,9 @@ def mix_stereo_chunk(
                     None,
                     None,
                 )
-            return out_f32.tobytes()
+            if len(out_f32) == out_n:
+                return out_f32.tobytes()
+            return memoryview(out_f32)[:out_n].tobytes()
 
         if use_np:
             lv = master_left * pack_gain
@@ -341,7 +359,12 @@ def mix_stereo_chunk(
     sampwidth = bit_depth // 8
 
     if use_c:
-        out_u8 = _dsp.alloc_u8(max_len * 2 * sampwidth)
+        out_nbytes = max_len * 2 * sampwidth
+        out_u8 = (
+            buffer_pool.get_out_u8(out_nbytes)
+            if buffer_pool is not None
+            else _dsp.alloc_u8(out_nbytes)
+        )
         rng_ptr = ctypes.byref(dither_rng) if (use_dither and dither_rng is not None) else None
         if want_m_vu or want_m_pk:
             vl_c = ctypes.c_double(0.0)
@@ -385,7 +408,9 @@ def mix_stereo_chunk(
                 None,
                 None,
             )
-        return out_u8.tobytes()
+        if len(out_u8) == out_nbytes:
+            return out_u8.tobytes()
+        return memoryview(out_u8)[:out_nbytes].tobytes()
 
     if use_np:
         if bit_depth == 24:

@@ -41,6 +41,7 @@ except Exception as _qt_exc:
     _PYSIDE6_IMPORT_ERROR = _qt_exc
     QObject = object  # type: ignore[assignment,misc]
     QMainWindow = object  # type: ignore[assignment,misc]
+    QLineEdit = object  # type: ignore[assignment,misc]
 
     def Signal(*_args, **_kwargs):  # type: ignore[no-redef]
         return None
@@ -177,19 +178,33 @@ sanitize_filename = sanitize_filename_stem
 from engine import (
     ChannelSnapshot,
     ChannelState,
+    MixBufferPool,
+    PrefetchChannelReaders,
+    RECOVERY_ARCHIVE_DIR,
     RECOVERY_PREFIX,
+    SUPPORTED_BUFFER_SIZES,
     StreamingWavReader,
     StreamingWavRecorder,
+    TailTracker,
     _audible_tail_indices,
     _estimate_delay_tail_frames,
     _estimate_effect_tail_frames,
+    build_channel_readers,
+    close_channel_handles,
+    compute_input_meters,
     decode_pcm_to_mono_float,
     default_recovered_save_path,
     extract_waveform_peaks,
     find_recoverable_recordings,
     is_reserved_recovery_filename,
+    list_audio_devices,
     mix_stereo_chunk,
+    open_channel_handles,
+    open_input_stream,
+    open_output_stream,
+    open_overdub_output_stream,
     pack_recorded_mono,
+    read_channel_chunks,
     recover_recording_to_path,
     render_offline_bounce,
     resample_linear,
@@ -219,6 +234,24 @@ class _UiBridge(QObject):
     def _execute(self, fn, args, kwargs):
         if self._active:
             fn(*args, **kwargs)
+
+
+class _FocusAwareLineEdit(QLineEdit):
+    """QLineEdit that enables the app-level focus-release filter only while focused."""
+
+    def __init__(self, parent=None, on_focus_change=None):
+        super().__init__(parent)
+        self._on_focus_change = on_focus_change
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        if self._on_focus_change is not None:
+            self._on_focus_change(True)
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        if self._on_focus_change is not None:
+            self._on_focus_change(False)
 
 
 class _MainWindow(QMainWindow):
@@ -310,6 +343,8 @@ class Window:
                 "PySide6 is required to launch the Mini-DAW GUI"
             ) from _PYSIDE6_IMPORT_ERROR
         self.buffer = 1024
+        self._input_device_index = None
+        self._output_device_index = None
         self.bitdepth = 16
         self.rec_bitdepth = 16
         self.rec_sample_format = "pcm"
@@ -379,14 +414,26 @@ class Window:
         # Open effect popup windows keyed by (channel_index_0_based, effect_name)
         self._effect_windows = {}
 
-        # Load persisted UI theme ('studio' or 'classic')
+        # Load persisted UI theme ('studio' or 'classic') and audio settings
         self._settings = QSettings("Mini-DAW", "Mini-DAW")
+        saved_buf = self._settings.value("audio/buffer_size", 1024)
+        try:
+            saved_buf_int = int(saved_buf)
+        except (TypeError, ValueError):
+            saved_buf_int = 1024
+        self.buffer = saved_buf_int if saved_buf_int in SUPPORTED_BUFFER_SIZES else 1024
+        self._output_device_name = str(self._settings.value("audio/output_device", "") or "")
+        self._input_device_name = str(self._settings.value("audio/input_device", "") or "")
+        self._name_filter_installed = False
+
         saved_theme = str(self._settings.value("ui/theme", "studio") or "studio")
         self._theme_key = saved_theme if saved_theme in THEMES else "studio"
         self.THEME = get_theme(self._theme_key)
         self._themed_headers = []
         self._themed_wells = []
+        self._tips_box = None
         self._theme_actions = {}
+        self._buffer_actions = {}
 
         # Build Qt6 main window
         self.root = _MainWindow(self)
@@ -598,6 +645,12 @@ class Window:
                 f"background-color: {T['bg_well']}; border: 1px solid {well_bd}; "
                 f"border-radius: {ctrl_r}px; {extra_css}"
             )
+        if self._tips_box is not None:
+            card_r = int(T.get("card_radius", 6))
+            self._tips_box.setStyleSheet(
+                f"background-color: {T['bg_header']}; border: 1px solid {well_bd}; "
+                f"border-radius: {card_r}px;"
+            )
 
         if hasattr(self, "timeline"):
             self.timeline.set_theme(T)
@@ -674,6 +727,35 @@ class Window:
         rec_act.setShortcut(QKeySequence("Ctrl+R"))
         rec_act.triggered.connect(self.press_rec)
         transport_menu.addAction(rec_act)
+
+        audio_menu = menubar.addMenu("&Audio")
+        buf_menu = audio_menu.addMenu("Buffer Size")
+        buf_group = QActionGroup(self.root)
+        buf_group.setExclusive(True)
+        buf_hints = {
+            128: "128 frames (~2.7 ms @ 48 kHz · Low Latency)",
+            256: "256 frames (~5.3 ms @ 48 kHz)",
+            512: "512 frames (~10.7 ms @ 48 kHz)",
+            1024: "1024 frames (~21.3 ms @ 48 kHz · Default)",
+        }
+        for bsize in SUPPORTED_BUFFER_SIZES:
+            b_act = QAction(buf_hints.get(bsize, f"{bsize} frames"), self.root)
+            b_act.setCheckable(True)
+            b_act.setChecked(bsize == self.buffer)
+            b_act.triggered.connect(lambda _checked=False, b=bsize: self._select_buffer_size(b))
+            buf_group.addAction(b_act)
+            buf_menu.addAction(b_act)
+            self._buffer_actions[bsize] = b_act
+
+        audio_menu.addSeparator()
+        self._output_device_menu = audio_menu.addMenu("Output Device")
+        self._output_device_menu.aboutToShow.connect(
+            lambda: self._populate_device_menu(self._output_device_menu, "output")
+        )
+        self._input_device_menu = audio_menu.addMenu("Input Device")
+        self._input_device_menu.aboutToShow.connect(
+            lambda: self._populate_device_menu(self._input_device_menu, "input")
+        )
 
         view_menu = menubar.addMenu("&View")
         zoom_in_act = QAction("Zoom In Timeline", self.root)
@@ -1243,12 +1325,11 @@ class Window:
         n_lbl.setProperty("class", "sectionLbl")
         body_layout.addWidget(n_lbl)
 
-        self.nameBox = QLineEdit(body)
+        self.nameBox = _FocusAwareLineEdit(body, on_focus_change=self._set_name_focus_filter)
         self.nameBox.setObjectName("nameBox")
         self.nameBox.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.nameBox.setPlaceholderText("Optional filename (e.g. final_mix)")
         self.nameBox.returnPressed.connect(self.nameBox.clearFocus)
-        self._app.installEventFilter(self.root)
         body_layout.addWidget(self.nameBox)
 
         # Recording & Export bit depth + TPDF dither selector
@@ -1428,9 +1509,11 @@ class Window:
 
         # Quick Guide
         tips_box = QFrame(body)
-        self._themed_wells.append((tips_box, ""))
+        self._tips_box = tips_box
+        card_r = int(T.get("card_radius", 6))
         tips_box.setStyleSheet(
-            f"background-color: {T['bg_header']}; border: 1px solid #38546e; border-radius: 6px;"
+            f"background-color: {T['bg_header']}; border: 1px solid {T.get('border_subtle', '#38546e')}; "
+            f"border-radius: {card_r}px;"
         )
         tips_layout = QVBoxLayout(tips_box)
         tips_layout.setContentsMargins(8, 6, 8, 6)
@@ -1513,66 +1596,156 @@ class Window:
         with self._master_lock:
             self._master_limiter_enabled = flag
 
+    def _set_name_focus_filter(self, active):
+        """Install/remove the global focus-release event filter only while nameBox is focused."""
+        if active and not self._name_filter_installed:
+            self._app.installEventFilter(self.root)
+            self._name_filter_installed = True
+        elif not active and self._name_filter_installed:
+            self._app.removeEventFilter(self.root)
+            self._name_filter_installed = False
+
+    def _select_buffer_size(self, buffer_size):
+        if buffer_size not in SUPPORTED_BUFFER_SIZES:
+            return
+        self.buffer = int(buffer_size)
+        if hasattr(self, "_settings"):
+            self._settings.setValue("audio/buffer_size", self.buffer)
+        for bsize, act in self._buffer_actions.items():
+            act.setChecked(bsize == self.buffer)
+        note = " (applies on next Play/Rec)" if self._is_busy() else ""
+        self._set_status(f"Buffer size: {self.buffer} frames{note}")
+
+    def _select_audio_device(self, kind, device_index, device_name):
+        name_val = str(device_name or "")
+        if kind == "output":
+            self._output_device_index = device_index
+            self._output_device_name = name_val
+            if hasattr(self, "_settings"):
+                self._settings.setValue("audio/output_device", name_val)
+            label = name_val if name_val else "System Default"
+            note = " (applies on next Play/Rec)" if self._is_busy() else ""
+            self._set_status(f"Output: {label}{note}")
+        else:
+            self._input_device_index = device_index
+            self._input_device_name = name_val
+            if hasattr(self, "_settings"):
+                self._settings.setValue("audio/input_device", name_val)
+            label = name_val if name_val else "System Default"
+            note = " (applies on next Rec)" if self._is_busy() else ""
+            self._set_status(f"Input: {label}{note}")
+
+    def _populate_device_menu(self, menu, kind):
+        menu.clear()
+        if pyaudio is None:
+            placeholder = QAction("PyAudio not installed", self.root)
+            placeholder.setEnabled(False)
+            menu.addAction(placeholder)
+            return
+
+        devices = []
+        pa = None
+        try:
+            pa = pyaudio.PyAudio()
+            info = list_audio_devices(pa)
+            devices = info["outputs"] if kind == "output" else info["inputs"]
+        except Exception as exc:
+            err_act = QAction(f"Could not query devices: {exc}", self.root)
+            err_act.setEnabled(False)
+            menu.addAction(err_act)
+            return
+        finally:
+            if pa is not None:
+                try:
+                    pa.terminate()
+                except Exception:
+                    pass
+
+        saved_name = self._output_device_name if kind == "output" else self._input_device_name
+        saved_idx = self._output_device_index if kind == "output" else self._input_device_index
+
+        grp = QActionGroup(menu)
+        grp.setExclusive(True)
+
+        default_act = QAction("System Default", menu)
+        default_act.setCheckable(True)
+        default_act.setChecked(saved_name == "" and saved_idx is None)
+        default_act.triggered.connect(
+            lambda _checked=False, k=kind: self._select_audio_device(k, None, "")
+        )
+        grp.addAction(default_act)
+        menu.addAction(default_act)
+
+        if devices:
+            menu.addSeparator()
+        matched_saved = False
+        for dev in devices:
+            dev_idx = dev["index"]
+            dev_name = dev["name"]
+            sr_khz = dev.get("default_sample_rate", 0) / 1000.0
+            ch_count = dev["max_output_channels"] if kind == "output" else dev["max_input_channels"]
+            sr_txt = f"{sr_khz:.1f} kHz" if sr_khz > 0 else ""
+            suffix = f" ({ch_count}ch, {sr_txt})" if sr_txt else f" ({ch_count}ch)"
+            act = QAction(f"{dev_name}{suffix}", menu)
+            act.setCheckable(True)
+            is_selected = False
+            if saved_idx is not None and dev_idx == saved_idx and (not saved_name or dev_name == saved_name):
+                is_selected = True
+            elif not matched_saved and saved_name and dev_name == saved_name:
+                is_selected = True
+            if is_selected:
+                matched_saved = True
+            act.setChecked(is_selected)
+            act.triggered.connect(
+                lambda _checked=False, k=kind, i=dev_idx, n=dev_name: self._select_audio_device(k, i, n)
+            )
+            grp.addAction(act)
+            menu.addAction(act)
+        if saved_name and not matched_saved:
+            default_act.setChecked(True)
+
+    def _resolve_device_index(self, pa, kind):
+        """Resolve a saved audio device by name/index, gracefully falling back to System Default."""
+        saved_name = self._output_device_name if kind == "output" else self._input_device_name
+        cached_idx = self._output_device_index if kind == "output" else self._input_device_index
+        if not saved_name and cached_idx is None:
+            return None
+        try:
+            info = list_audio_devices(pa)
+            entries = info["outputs"] if kind == "output" else info["inputs"]
+        except Exception:
+            return cached_idx
+        if cached_idx is not None:
+            for dev in entries:
+                if dev["index"] == cached_idx and (not saved_name or dev["name"] == saved_name):
+                    return cached_idx
+        if saved_name:
+            for dev in entries:
+                if dev["name"] == saved_name:
+                    return dev["index"]
+        return None
+
     def _open_output_stream(self, pa, preferred_rate):
         """Open stereo PyAudio output stream preferring paFloat32, falling back to paInt16."""
-        rates = [int(preferred_rate)]
-        try:
-            dev_rate = int(pa.get_default_output_device_info().get("defaultSampleRate", 44100))
-            if dev_rate > 0 and dev_rate not in rates:
-                rates.append(dev_rate)
-        except Exception:
-            pass
-
-        last_exc = None
-        for pa_fmt, out_fmt, frame_bytes in (
-            (pyaudio.paFloat32, "float32", 8),
-            (pyaudio.paInt16, "pcm", 4),
-        ):
-            for sr in rates:
-                try:
-                    stream = pa.open(
-                        format=pa_fmt,
-                        channels=2,
-                        rate=sr,
-                        output=True,
-                        frames_per_buffer=self.buffer,
-                    )
-                    return stream, sr, out_fmt, frame_bytes
-                except OSError as exc:
-                    last_exc = exc
-        raise last_exc if last_exc is not None else OSError("Could not open audio output stream")
+        return open_output_stream(
+            pa,
+            preferred_rate,
+            frames_per_buffer=self.buffer,
+            device_index=self._resolve_device_index(pa, "output"),
+            pa_module=pyaudio,
+        )
 
     def _open_input_stream(self, pa, preferred_rate, target_bitdepth=16, target_sample_format="pcm"):
         """Open mono PyAudio input stream (prefers paFloat32 for 24-bit/32f capture, paInt16 fallback)."""
-        rates = [int(preferred_rate)]
-        try:
-            dev_rate = int(pa.get_default_input_device_info().get("defaultSampleRate", 44100))
-            if dev_rate > 0 and dev_rate not in rates:
-                rates.append(dev_rate)
-        except Exception:
-            pass
-
-        prefer_float = (target_sample_format == "float") or (int(target_bitdepth) >= 24)
-        fmts = (
-            ((pyaudio.paFloat32, "float32", 4), (pyaudio.paInt16, "int16", 2))
-            if prefer_float
-            else ((pyaudio.paInt16, "int16", 2),)
+        return open_input_stream(
+            pa,
+            preferred_rate,
+            target_bitdepth=target_bitdepth,
+            target_sample_format=target_sample_format,
+            frames_per_buffer=self.buffer,
+            device_index=self._resolve_device_index(pa, "input"),
+            pa_module=pyaudio,
         )
-        last_exc = None
-        for pa_fmt, cap_fmt, frame_bytes in fmts:
-            for sr in rates:
-                try:
-                    stream = pa.open(
-                        format=pa_fmt,
-                        channels=1,
-                        rate=sr,
-                        input=True,
-                        frames_per_buffer=self.buffer,
-                    )
-                    return stream, sr, cap_fmt, frame_bytes
-                except OSError as exc:
-                    last_exc = exc
-        raise last_exc if last_exc is not None else OSError("Could not open audio input stream")
 
     def _on_master_vol_change(self, db):
         gain = db_to_linear(db)
@@ -2113,53 +2286,35 @@ class Window:
         stream = None
         wav_handles = [None] * 4
         readers = [None] * 4
+        prefetch = None
 
         try:
             print("Now playing...")
-            session_rate = None
-
-            for idx, ch in enumerate(self.channel_states):
-                path = ch.get_filepath()
-                if path:
-                    wf = open_wav_read(path)
-                    wav_handles[idx] = wf
-                    fr = wf.getframerate()
-                    if fr > 0 and (session_rate is None or fr > session_rate):
-                        session_rate = fr
-
-            if session_rate is None:
-                session_rate = self.rate
+            wav_handles, session_rate = open_channel_handles(
+                self.channel_states, default_rate=self.rate
+            )
 
             pa = pyaudio.PyAudio()
             stream, session_rate, out_fmt, out_frame_bytes = self._open_output_stream(
                 pa, session_rate
             )
-
-            for idx, wf in enumerate(wav_handles):
-                if wf is not None:
-                    readers[idx] = StreamingWavReader(wf, session_rate)
+            readers = build_channel_readers(wav_handles, session_rate)
+            prefetch = PrefetchChannelReaders(readers, self.buffer)
+            tail = TailTracker()
+            buffer_pool = MixBufferPool(self.buffer)
 
             def _apply_seek(target_sec):
-                nonlocal frames_played, in_tail, tail_frames_remaining, silence_cycle_frames, consecutive_silent_frames
-                for rdr in readers:
-                    if rdr is not None:
-                        rdr.seek(target_sec)
+                nonlocal frames_played
+                prefetch.seek(target_sec)
                 for ch_s in self.channel_states:
                     ch_s.reset_effects()
                 if hasattr(self, "_master_limiter"):
                     self._master_limiter.reset()
                 frames_played = int(round(target_sec * session_rate))
-                in_tail = False
-                tail_frames_remaining = 0
-                silence_cycle_frames = 0
-                consecutive_silent_frames = 0
+                tail.reset()
 
             frames_played = 0
             last_ui_update = 0.0
-            tail_frames_remaining = 0
-            silence_cycle_frames = 0
-            consecutive_silent_frames = 0
-            in_tail = False
             chunk_levels = [0.0, 0.0, 0.0, 0.0]
             master_levels = [0.0, 0.0]
             chunk_true_peaks = [0.0, 0.0, 0.0, 0.0]
@@ -2214,49 +2369,26 @@ class Window:
                     self._set_status(f"Playing {format_timecode(elapsed)}")
                     last_ui_update = time.monotonic()
 
-                chunks = [[] for _ in range(4)]
-                any_data = False
-
-                for idx, rdr in enumerate(readers):
-                    if rdr is None:
-                        continue
-                    mono = rdr.read(self.buffer)
-                    if len(mono) == 0:
-                        continue
-                    any_data = True
-                    chunks[idx] = mono
-
+                chunks, any_data = prefetch.read()
                 snapshots = [ch.snapshot() for ch in self.channel_states]
                 master_gain = self._get_master_volume()
 
                 if not any_data:
-                    if not in_tail:
-                        tail_indices = _audible_tail_indices(snapshots, master_gain)
-                        if not tail_indices:
+                    if not tail.in_tail:
+                        if not tail.begin(snapshots, session_rate, self.buffer, master_gain=master_gain):
                             print("Audio ended")
                             break
-                        silence_cycle_frames, tail_frames_remaining = _estimate_effect_tail_frames(
-                            tail_indices,
-                            snapshots,
-                            session_rate,
-                            self.buffer,
-                        )
-                        if tail_frames_remaining <= 0:
-                            print("Audio ended")
-                            break
-                        in_tail = True
-                        consecutive_silent_frames = 0
-                    if tail_frames_remaining <= 0:
+                    tail_chunk_len = tail.next_chunk_len(self.buffer)
+                    if tail_chunk_len <= 0:
                         print("Audio ended")
                         break
-                    tail_chunk_len = min(self.buffer, tail_frames_remaining)
-                    tail_frames_remaining -= tail_chunk_len
                     tail_indices = _audible_tail_indices(snapshots, master_gain)
                     if not tail_indices:
                         print("Audio ended")
                         break
+                    zero_chunk = buffer_pool.get_zero_chunk(tail_chunk_len)
                     for idx in tail_indices:
-                        chunks[idx] = [0.0] * tail_chunk_len
+                        chunks[idx] = zero_chunk
 
                 active_limiter = (
                     self._master_limiter
@@ -2275,6 +2407,7 @@ class Window:
                     master_limiter=active_limiter,
                     out_format=out_fmt,
                     clamp_float=True,
+                    buffer_pool=buffer_pool,
                 )
                 self._set_meter_peaks(
                     chunk_levels, master_levels, chunk_true_peaks, master_true_peaks
@@ -2288,14 +2421,11 @@ class Window:
                         if self._pending_seek_sec is None and not self._stop_event.is_set():
                             self._playhead_sec = frames_played / float(session_rate)
 
-                    if in_tail:
-                        if max(master_true_peaks[0], master_true_peaks[1]) < 1.2e-4:
-                            consecutive_silent_frames += block_frames
-                            if consecutive_silent_frames >= silence_cycle_frames:
-                                print("Audio ended")
-                                break
-                        else:
-                            consecutive_silent_frames = 0
+                    if tail.should_stop_after_block(
+                        master_true_peaks[0], master_true_peaks[1], block_frames
+                    ):
+                        print("Audio ended")
+                        break
 
                 now = time.monotonic()
                 if now - last_ui_update >= 0.25 and not self._stop_event.is_set():
@@ -2321,6 +2451,11 @@ class Window:
             self._ui_call(self._show_error, "Playback Error", f"An error occurred during playback:\n{exc}")
         finally:
             self._reset_meter_peaks()
+            if prefetch is not None:
+                try:
+                    prefetch.close()
+                except Exception:
+                    pass
             for wf in wav_handles:
                 if wf is not None:
                     try:
@@ -2448,43 +2583,31 @@ class Window:
                 BASE_DIR, session_rate, cap_fmt, rec_bd, rec_sfmt
             )
 
-            has_overdub = False
-            for idx, ch in enumerate(self.channel_states):
-                if idx in armed_indices:
-                    continue
-                path = ch.get_filepath()
-                if path:
-                    wf = open_wav_read(path)
-                    wav_handles[idx] = wf
-                    readers[idx] = StreamingWavReader(wf, session_rate)
-                    has_overdub = True
+            wav_handles, _od_rate = open_channel_handles(
+                self.channel_states, skip_indices=armed_indices, default_rate=session_rate
+            )
+            has_overdub = any(wf is not None for wf in wav_handles)
 
             overdub_out_fmt = "pcm"
+            overdub_rate = session_rate
             if has_overdub:
-                last_od_exc = None
-                for pa_fmt, fmt_name in ((pyaudio.paFloat32, "float32"), (pyaudio.paInt16, "pcm")):
-                    try:
-                        out_stream = pa.open(
-                            format=pa_fmt,
-                            channels=2,
-                            rate=session_rate,
-                            output=True,
-                            frames_per_buffer=self.buffer,
-                        )
-                        overdub_out_fmt = fmt_name
-                        break
-                    except Exception as exc:
-                        out_stream = None
-                        last_od_exc = exc
+                out_stream, overdub_out_fmt, overdub_rate, last_od_exc = open_overdub_output_stream(
+                    pa,
+                    session_rate,
+                    frames_per_buffer=self.buffer,
+                    device_index=self._resolve_device_index(pa, "output"),
+                    pa_module=pyaudio,
+                )
                 if out_stream is None:
                     print(f"Overdub monitor unavailable, recording without playback: {last_od_exc}")
+                else:
+                    readers = build_channel_readers(wav_handles, overdub_rate)
 
             frames_recorded = 0
+            od_frames_written = 0
             last_ui_update = 0.0
-            overdub_in_tail = False
-            overdub_tail_rem = 0
-            overdub_silence_cycle = 0
-            overdub_consec_silent = 0
+            overdub_tail = TailTracker()
+            buffer_pool = MixBufferPool(self.buffer)
             armed_set = set(armed_indices)
             chunk_levels = [0.0, 0.0, 0.0, 0.0]
             master_levels = [0.0, 0.0]
@@ -2504,41 +2627,7 @@ class Window:
                 raw_in = in_stream.read(self.buffer, exception_on_overflow=False)
                 recorder.write(raw_in)
                 frames_recorded += len(raw_in) // in_frame_bytes
-
-                if cap_fmt == "float32":
-                    in_arr = array.array("f")
-                    in_arr.frombytes(raw_in[: (len(raw_in) // 4) * 4])
-                    if in_arr:
-                        in_sq = 0.0
-                        in_max = 0.0
-                        for v in in_arr:
-                            fv = float(v)
-                            if math.isfinite(fv):
-                                in_sq += fv * fv
-                                av = fv if fv >= 0.0 else -fv
-                                if av > in_max:
-                                    in_max = av
-                        in_vu = math.sqrt(in_sq / float(len(in_arr))) * 1.4142135623730951
-                        in_pk = in_max
-                    else:
-                        in_vu = 0.0
-                        in_pk = 0.0
-                else:
-                    in_pcm = array.array("h")
-                    in_pcm.frombytes(raw_in[: (len(raw_in) // 2) * 2])
-                    if in_pcm:
-                        in_sq = 0
-                        in_max = 0
-                        for v in in_pcm:
-                            in_sq += v * v
-                            av = v if v >= 0 else -v
-                            if av > in_max:
-                                in_max = av
-                        in_vu = math.sqrt(in_sq / float(len(in_pcm))) * (1.4142135623730951 / 32768.0)
-                        in_pk = in_max / 32768.0
-                    else:
-                        in_vu = 0.0
-                        in_pk = 0.0
+                in_vu, in_pk = compute_input_meters(raw_in, cap_fmt)
 
                 for i in range(4):
                     chunk_levels[i] = 0.0
@@ -2549,16 +2638,12 @@ class Window:
                 master_true_peaks[1] = 0.0
 
                 if out_stream is not None:
-                    chunks = [[] for _ in range(4)]
-                    any_data = False
-                    for idx, rdr in enumerate(readers):
-                        if rdr is None:
-                            continue
-                        mono = rdr.read(self.buffer)
-                        if len(mono) == 0:
-                            continue
-                        any_data = True
-                        chunks[idx] = mono
+                    if overdub_rate == session_rate:
+                        od_block = self.buffer
+                    else:
+                        target_od = int(round(frames_recorded * overdub_rate / float(session_rate)))
+                        od_block = max(1, target_od - od_frames_written)
+                    chunks, any_data = read_channel_chunks(readers, od_block)
 
                     raw_snaps = [ch.snapshot() for ch in self.channel_states]
                     # Mask armed channels so Solo on an armed channel never silences backing tracks
@@ -2570,34 +2655,20 @@ class Window:
 
                     close_overdub = False
                     if not any_data:
-                        if not overdub_in_tail:
-                            tail_indices = _audible_tail_indices(snapshots, master_gain)
-                            if not tail_indices:
+                        if not overdub_tail.in_tail:
+                            if not overdub_tail.begin(
+                                snapshots, overdub_rate, od_block, master_gain=master_gain
+                            ):
                                 close_overdub = True
-                            else:
-                                overdub_silence_cycle, overdub_tail_rem = _estimate_effect_tail_frames(
-                                    tail_indices,
-                                    snapshots,
-                                    session_rate,
-                                    self.buffer,
-                                )
-                                if overdub_tail_rem <= 0:
-                                    close_overdub = True
-                                else:
-                                    overdub_in_tail = True
-                                    overdub_consec_silent = 0
                         if not close_overdub:
-                            if overdub_tail_rem <= 0:
+                            tail_len = overdub_tail.next_chunk_len(od_block)
+                            tail_indices = _audible_tail_indices(snapshots, master_gain)
+                            if tail_len <= 0 or not tail_indices:
                                 close_overdub = True
                             else:
-                                tail_indices = _audible_tail_indices(snapshots, master_gain)
-                                if not tail_indices:
-                                    close_overdub = True
-                                else:
-                                    tail_len = min(self.buffer, overdub_tail_rem)
-                                    overdub_tail_rem -= tail_len
-                                    for idx in tail_indices:
-                                        chunks[idx] = [0.0] * tail_len
+                                zero_chunk = buffer_pool.get_zero_chunk(tail_len)
+                                for idx in tail_indices:
+                                    chunks[idx] = zero_chunk
 
                     if not close_overdub:
                         active_limiter = (
@@ -2608,7 +2679,7 @@ class Window:
                         pcm_bytes = mix_stereo_chunk(
                             chunks,
                             snapshots,
-                            session_rate,
+                            overdub_rate,
                             out_levels=chunk_levels,
                             master_gain=master_gain,
                             out_master_levels=master_levels,
@@ -2617,18 +2688,17 @@ class Window:
                             master_limiter=active_limiter,
                             out_format=overdub_out_fmt,
                             clamp_float=True,
+                            buffer_pool=buffer_pool,
                         )
                         if pcm_bytes:
                             out_stream.write(pcm_bytes)
-                            if overdub_in_tail:
-                                od_frame_bytes = 8 if overdub_out_fmt == "float32" else 4
-                                block_frames = len(pcm_bytes) // od_frame_bytes
-                                if max(master_true_peaks[0], master_true_peaks[1]) < 1.2e-4:
-                                    overdub_consec_silent += block_frames
-                                    if overdub_consec_silent >= overdub_silence_cycle:
-                                        close_overdub = True
-                                else:
-                                    overdub_consec_silent = 0
+                            od_frame_bytes = 8 if overdub_out_fmt == "float32" else 4
+                            block_frames = len(pcm_bytes) // od_frame_bytes
+                            od_frames_written += block_frames
+                            if overdub_tail.should_stop_after_block(
+                                master_true_peaks[0], master_true_peaks[1], block_frames
+                            ):
+                                close_overdub = True
 
                     if close_overdub:
                         try:
@@ -3126,7 +3196,7 @@ class Window:
         if self._shutdown_progress_dlg is not None:
             self._shutdown_progress_dlg.close()
             self._shutdown_progress_dlg = None
-        self._app.removeEventFilter(self.root)
+        self._set_name_focus_filter(False)
         self._meter_timer.stop()
         self._ui_bridge.shutdown()
         self._stop_event.set()

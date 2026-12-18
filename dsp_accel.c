@@ -1010,3 +1010,59 @@ void dsp_pack_mono_f32_to_i24(
         out_bytes[off++] = (uint8_t)((u >> 16) & 0xFFu);
     }
 }
+
+/* Compute AES-17 VU (RMS * sqrt(2)) and true peak for mono float32 capture bytes. */
+void dsp_meter_f32_mono(
+    const uint8_t *raw,
+    size_t nbytes,
+    double *out_vu,
+    double *out_peak
+) {
+    if (out_vu) *out_vu = 0.0;
+    if (out_peak) *out_peak = 0.0;
+    if (!raw || nbytes < 4) {
+        return;
+    }
+    size_t n = nbytes / 4;
+    double sq = 0.0;
+    double pk = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        double fv = (double)_read_f32(raw + i * 4);
+        if (isfinite(fv)) {
+            sq += fv * fv;
+            double av = fv >= 0.0 ? fv : -fv;
+            if (av > pk) {
+                pk = av;
+            }
+        }
+    }
+    if (out_vu) *out_vu = sqrt(sq / (double)n) * SQRT2_VAL;
+    if (out_peak) *out_peak = pk;
+}
+
+/* Compute AES-17 VU (RMS * sqrt(2)) and true peak for mono signed int16 capture bytes. */
+void dsp_meter_i16_mono(
+    const uint8_t *raw,
+    size_t nbytes,
+    double *out_vu,
+    double *out_peak
+) {
+    if (out_vu) *out_vu = 0.0;
+    if (out_peak) *out_peak = 0.0;
+    if (!raw || nbytes < 2) {
+        return;
+    }
+    size_t n = nbytes / 2;
+    double sq = 0.0;
+    int32_t pk = 0;
+    for (size_t i = 0; i < n; ++i) {
+        int32_t v = (int32_t)_read_i16(raw + i * 2);
+        sq += (double)v * (double)v;
+        int32_t av = v >= 0 ? v : -v;
+        if (av > pk) {
+            pk = av;
+        }
+    }
+    if (out_vu) *out_vu = sqrt(sq / (double)n) * (SQRT2_VAL / 32768.0);
+    if (out_peak) *out_peak = (double)pk / 32768.0;
+}

@@ -10,9 +10,11 @@ try:
 except Exception:
     _dsp = None
 
+from engine.buffers import MixBufferPool
 from engine.mixer import mix_stereo_chunk
 from engine.resampler import StreamingWavReader
 from engine.tails import _audible_tail_indices, _estimate_effect_tail_frames
+from engine.transport import TailTracker, close_channel_handles, read_channel_chunks
 from wav_io import open_wav_read, open_wav_write
 
 
@@ -105,13 +107,11 @@ def render_offline_bounce(
         frames_written = 0
         last_prog_time = 0.0
         last_prog_pct = -1
-        tail_frames_remaining = 0
-        silence_cycle_frames = 0
-        consecutive_silent_frames = 0
-        in_tail = False
+        tail = TailTracker()
         tail_peaks = [0.0, 0.0]
         frame_bytes = 2 * sampwidth
         out_fmt_arg = "float32" if sample_format == "float" else "pcm"
+        buffer_pool = MixBufferPool(chunk_size)
 
         out_dir = os.path.dirname(os.path.abspath(out_path)) or "."
         os.makedirs(out_dir, exist_ok=True)
@@ -134,43 +134,23 @@ def render_offline_bounce(
                     if stop_event is not None and stop_event.is_set():
                         cancelled = True
                         break
-                    chunks = [[] for _ in range(len(channel_states))]
-                    any_data = False
-
-                    for idx, rdr in enumerate(readers):
-                        if rdr is None:
-                            continue
-                        mono = rdr.read(chunk_size)
-                        if len(mono) == 0:
-                            continue
-                        any_data = True
-                        chunks[idx] = mono
+                    chunks, any_data = read_channel_chunks(readers, chunk_size)
 
                     if not any_data:
-                        if not in_tail:
-                            if not tail_indices_init:
-                                break
-                            silence_cycle_frames, tail_frames_remaining = _estimate_effect_tail_frames(
-                                tail_indices_init,
+                        if not tail.in_tail:
+                            if not tail.begin(
                                 snapshots,
                                 session_rate,
                                 tail_step,
+                                master_gain=frozen_master_gain,
                                 offline_procs=offline_procs,
-                            )
-                            if tail_frames_remaining <= 0:
+                                tail_indices=tail_indices_init,
+                            ):
                                 break
-                            in_tail = True
-                            consecutive_silent_frames = 0
-                        if tail_frames_remaining <= 0:
+                        tail_chunk_len = tail.next_chunk_len(tail_step)
+                        if tail_chunk_len <= 0:
                             break
-                        tail_chunk_len = min(tail_step, tail_frames_remaining)
-                        tail_frames_remaining -= tail_chunk_len
-                        if use_c:
-                            zero_chunk = _dsp.alloc_f64(tail_chunk_len)
-                        elif use_np:
-                            zero_chunk = _dsp.alloc_np_f64(tail_chunk_len)
-                        else:
-                            zero_chunk = [0.0] * tail_chunk_len
+                        zero_chunk = buffer_pool.get_zero_chunk(tail_chunk_len)
                         for idx in tail_indices_init:
                             chunks[idx] = zero_chunk
 
@@ -180,7 +160,7 @@ def render_offline_bounce(
                         session_rate,
                         offline_processors=offline_procs,
                         master_gain=frozen_master_gain,
-                        out_master_peaks=tail_peaks if in_tail else None,
+                        out_master_peaks=tail_peaks if tail.in_tail else None,
                         fx_executor=fx_pool,
                         out_bit_depth=bit_depth,
                         dither_tpdf=use_dither,
@@ -188,19 +168,16 @@ def render_offline_bounce(
                         master_limiter=offline_limiter,
                         out_format=out_fmt_arg,
                         clamp_float=False,
+                        buffer_pool=buffer_pool,
+                        skip_inaudible_fx=True,
                     )
                     if pcm_bytes:
                         block_frames = len(pcm_bytes) // frame_bytes
                         bounce_wf.writeframes(pcm_bytes)
                         frames_written += block_frames
 
-                        if in_tail:
-                            if max(tail_peaks[0], tail_peaks[1]) < 1.2e-4:
-                                consecutive_silent_frames += block_frames
-                                if consecutive_silent_frames >= silence_cycle_frames:
-                                    break
-                            else:
-                                consecutive_silent_frames = 0
+                        if tail.should_stop_after_block(tail_peaks[0], tail_peaks[1], block_frames):
+                            break
 
                         if on_progress is not None:
                             now = time.monotonic()
@@ -249,9 +226,4 @@ def render_offline_bounce(
                 pass
         raise
     finally:
-        for wf in wav_handles:
-            if wf is not None:
-                try:
-                    wf.close()
-                except Exception:
-                    pass
+        close_channel_handles(wav_handles)

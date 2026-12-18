@@ -30,6 +30,8 @@ export class MiniDawAudioClient {
     this.tracks = [null, null, null, null];
     this.trackMeta = [null, null, null, null];
     this.loadGens = [0, 0, 0, 0];
+    this.activeBounceWorker = null;
+    this._activeBounceReject = null;
   }
 
   _fetchWasmBytes() {
@@ -345,9 +347,34 @@ export class MiniDawAudioClient {
   }
 
   /**
+   * Cancel an in-progress offline bounce Web Worker immediately.
+   */
+  cancelBounce() {
+    if (!this.activeBounceWorker) return false;
+    const worker = this.activeBounceWorker;
+    const rejectFn = this._activeBounceReject;
+    this.activeBounceWorker = null;
+    this._activeBounceReject = null;
+    try {
+      worker.terminate();
+    } catch {
+      // ignore
+    }
+    if (rejectFn) {
+      const err = new Error('Bounce cancelled');
+      err.cancelled = true;
+      rejectFn(err);
+    }
+    return true;
+  }
+
+  /**
    * Run offline WAV bounce in a dedicated module Web Worker.
    */
   async bounceMix({ channels, master, format, onProgress }) {
+    if (this.activeBounceWorker) {
+      this.cancelBounce();
+    }
     const wasmBytes = await this._fetchWasmBytes();
     const sr = this.ctx ? this.ctx.sampleRate : (this.trackMeta.find(Boolean)?.renderRate || 44100);
 
@@ -369,21 +396,32 @@ export class MiniDawAudioClient {
 
     return new Promise((resolve, reject) => {
       const worker = new Worker('./audio/bounce-worker.js', { type: 'module' });
+      this.activeBounceWorker = worker;
+      this._activeBounceReject = reject;
+
+      const cleanup = () => {
+        if (this.activeBounceWorker === worker) {
+          this.activeBounceWorker = null;
+          this._activeBounceReject = null;
+        }
+        worker.terminate();
+      };
+
       worker.onmessage = (ev) => {
         const msg = ev.data;
         if (!msg) return;
         if (msg.type === 'progress') {
           if (onProgress) onProgress(msg.fraction, msg.label);
         } else if (msg.type === 'done') {
-          worker.terminate();
+          cleanup();
           resolve(msg);
         } else if (msg.type === 'error') {
-          worker.terminate();
+          cleanup();
           reject(new Error(msg.message || 'Bounce failed'));
         }
       };
       worker.onerror = (err) => {
-        worker.terminate();
+        cleanup();
         reject(new Error(err.message || 'Bounce worker error'));
       };
       worker.postMessage(

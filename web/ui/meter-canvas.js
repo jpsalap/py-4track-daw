@@ -39,10 +39,32 @@ export class LevelMeterCanvas {
     this.targetVuNorm = new Float32Array(this.nBars);
     this.peakNorm = new Float32Array(this.nBars);
     this.peakHoldUntil = new Float64Array(this.nBars);
+    this._needsRender = true;
+    this._barGrad = null;
+    this._theme = {
+      isClassic: false,
+      bgWell: '#0e1924',
+      borderCol: '#36536e',
+      mutedCol: '#9cb8d1',
+    };
 
     this.cssW = stereo ? 64 : 44;
     this.cssH = stereo ? 215 : 170;
+    this.refreshTheme(false);
     this.resize();
+  }
+
+  refreshTheme(redraw = true) {
+    const theme = document.documentElement.getAttribute('data-theme') || 'studio';
+    const styles = getComputedStyle(document.documentElement);
+    this._theme = {
+      isClassic: theme === 'classic',
+      bgWell: styles.getPropertyValue('--meter-bg').trim() || '#0e1924',
+      borderCol: styles.getPropertyValue('--meter-border').trim() || '#36536e',
+      mutedCol: styles.getPropertyValue('--text-muted').trim() || '#9cb8d1',
+    };
+    this._needsRender = true;
+    if (redraw) this.render();
   }
 
   resize() {
@@ -55,6 +77,22 @@ export class LevelMeterCanvas {
     this.canvas.width = Math.floor(w * dpr);
     this.canvas.height = Math.floor(h * dpr);
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    // Prebuild Studio Dark vertical bar gradient once per resize
+    const padTop = 8;
+    const padBot = this.stereo ? 18 : 8;
+    const barH = Math.max(40, h - padTop - padBot);
+    const innerTop = padTop + 2;
+    const innerH = barH - 4;
+    const grad = this.ctx.createLinearGradient(0, innerTop + innerH, 0, innerTop);
+    grad.addColorStop(0.0, '#1fa66a');
+    grad.addColorStop(0.62, '#48d18a');
+    grad.addColorStop(0.80, '#f5c542');
+    grad.addColorStop(0.92, '#f27a30');
+    grad.addColorStop(1.0, '#f24957');
+    this._barGrad = grad;
+
+    this._needsRender = true;
     this.render();
   }
 
@@ -62,11 +100,16 @@ export class LevelMeterCanvas {
     for (let i = 0; i < this.nBars; i++) {
       const vuDb = linearToDb(vuList[i] || 0);
       const pkDb = linearToDb(pkList[i] || 0);
-      this.targetVuNorm[i] = dbToNorm(vuDb);
+      const nextTarget = dbToNorm(vuDb);
+      if (nextTarget !== this.targetVuNorm[i]) {
+        this.targetVuNorm[i] = nextTarget;
+        this._needsRender = true;
+      }
       const pkN = dbToNorm(pkDb);
-      if (pkN >= this.peakNorm[i]) {
+      if (pkN >= this.peakNorm[i] && pkN > 0) {
         this.peakNorm[i] = pkN;
         this.peakHoldUntil[i] = nowMs + 1800;
+        this._needsRender = true;
       }
     }
   }
@@ -76,37 +119,50 @@ export class LevelMeterCanvas {
     this.targetVuNorm.fill(0);
     this.peakNorm.fill(0);
     this.peakHoldUntil.fill(0);
+    this._needsRender = false;
     this.render();
   }
 
   tick(dtSec, nowMs) {
+    let active = this._needsRender;
+    for (let i = 0; i < this.nBars; i++) {
+      if (this.vuNorm[i] > 0 || this.targetVuNorm[i] > 0 || this.peakNorm[i] > 0) {
+        active = true;
+        break;
+      }
+    }
+    if (!active) return;
+
     // VU ballistics: snappy rise (~60 ms), ~300 ms fall
     const riseCoeff = 1.0 - Math.exp(-dtSec / 0.055);
     const fallCoeff = 1.0 - Math.exp(-dtSec / 0.24);
+    let changed = this._needsRender;
     for (let i = 0; i < this.nBars; i++) {
       const target = this.targetVuNorm[i];
       const cur = this.vuNorm[i];
-      this.vuNorm[i] = target > cur ? cur + (target - cur) * riseCoeff : cur + (target - cur) * fallCoeff;
-      if (this.vuNorm[i] < 0.002) this.vuNorm[i] = 0;
+      let next = target > cur ? cur + (target - cur) * riseCoeff : cur + (target - cur) * fallCoeff;
+      if (next < 0.002 && target === 0) next = 0;
+      if (Math.abs(next - cur) > 1e-4 || (next === 0 && cur > 0)) {
+        this.vuNorm[i] = next;
+        changed = true;
+      }
 
       if (nowMs > this.peakHoldUntil[i] && this.peakNorm[i] > 0) {
         this.peakNorm[i] = Math.max(0, this.peakNorm[i] - dtSec * 0.45);
+        changed = true;
       }
     }
-    this.render();
+    this._needsRender = false;
+    if (changed) {
+      this.render();
+    }
   }
 
   render() {
     const ctx = this.ctx;
     const W = this.cssW;
     const H = this.cssH;
-    const theme = document.documentElement.getAttribute('data-theme') || 'studio';
-    const isClassic = theme === 'classic';
-
-    const styles = getComputedStyle(document.documentElement);
-    const bgWell = styles.getPropertyValue('--meter-bg').trim() || '#0e1924';
-    const borderCol = styles.getPropertyValue('--meter-border').trim() || '#36536e';
-    const mutedCol = styles.getPropertyValue('--text-muted').trim() || '#9cb8d1';
+    const { isClassic, bgWell, borderCol, mutedCol } = this._theme;
 
     ctx.clearRect(0, 0, W, H);
 
@@ -173,17 +229,10 @@ export class LevelMeterCanvas {
           ctx.fillRect(innerX, sy, innerW, segH);
         }
       } else {
-        // Studio Dark smooth gradient bar
-        const grad = ctx.createLinearGradient(0, innerTop + innerH, 0, innerTop);
-        grad.addColorStop(0.0, '#1fa66a');
-        grad.addColorStop(0.62, '#48d18a');
-        grad.addColorStop(0.80, '#f5c542');
-        grad.addColorStop(0.92, '#f27a30');
-        grad.addColorStop(1.0, '#f24957');
-
-        if (level > 0.002) {
+        // Studio Dark smooth gradient bar (reusing cached resize-scoped gradient)
+        if (level > 0.002 && this._barGrad) {
           const fillH = Math.max(1, level * innerH);
-          ctx.fillStyle = grad;
+          ctx.fillStyle = this._barGrad;
           ctx.fillRect(innerX, innerTop + innerH - fillH, innerW, fillH);
         }
       }
