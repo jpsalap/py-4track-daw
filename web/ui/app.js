@@ -18,9 +18,107 @@ const FX_KEYS = [
   { key: 'delay', label: 'Delay' },
 ];
 
+const TRACK_COLOR_PALETTE = [
+  { label: 'Sky Blue', hex: '#4da3ff' },
+  { label: 'Emerald', hex: '#48d18a' },
+  { label: 'Amber Gold', hex: '#f5c542' },
+  { label: 'Violet', hex: '#a375ff' },
+  { label: 'Coral Red', hex: '#f25f5c' },
+  { label: 'Cyan', hex: '#38d9e8' },
+  { label: 'Rose Pink', hex: '#f472b6' },
+  { label: 'Tangerine', hex: '#fb923c' },
+];
+
+class UndoStack {
+  constructor({ maxDepth = 150, onChange = () => {} } = {}) {
+    this.maxDepth = maxDepth;
+    this.onChange = onChange;
+    this.stack = [];
+    this.index = 0;
+    this.replaying = false;
+  }
+
+  get canUndo() {
+    return this.index > 0;
+  }
+
+  get canRedo() {
+    return this.index < this.stack.length;
+  }
+
+  get undoText() {
+    return this.canUndo ? this.stack[this.index - 1].description : '';
+  }
+
+  get redoText() {
+    return this.canRedo ? this.stack[this.index].description : '';
+  }
+
+  clear() {
+    this.stack.length = 0;
+    this.index = 0;
+    this.onChange();
+  }
+
+  push(cmd) {
+    if (this.replaying) return;
+    const now = performance.now();
+    cmd.ts = now;
+    if (this.index < this.stack.length) {
+      this.stack.length = this.index;
+    }
+    const prev = this.index > 0 ? this.stack[this.index - 1] : null;
+    if (prev && cmd.mergeKey && prev.mergeKey === cmd.mergeKey && now - prev.ts <= (cmd.mergeWindowMs || 650)) {
+      prev.redo = cmd.redo;
+      prev.description = cmd.description;
+      prev.ts = now;
+      this.onChange();
+      return;
+    }
+    this.stack.push(cmd);
+    this.index += 1;
+    if (this.stack.length > this.maxDepth) {
+      const drop = this.stack.length - this.maxDepth;
+      this.stack.splice(0, drop);
+      this.index -= drop;
+    }
+    this.onChange();
+  }
+
+  undo() {
+    if (!this.canUndo) return null;
+    const cmd = this.stack[this.index - 1];
+    this.replaying = true;
+    try {
+      cmd.undo();
+    } finally {
+      this.replaying = false;
+    }
+    this.index -= 1;
+    this.onChange();
+    return cmd.description;
+  }
+
+  redo() {
+    if (!this.canRedo) return null;
+    const cmd = this.stack[this.index];
+    this.replaying = true;
+    try {
+      cmd.redo();
+    } finally {
+      this.replaying = false;
+    }
+    this.index += 1;
+    this.onChange();
+    return cmd.description;
+  }
+}
+
 function createDefaultChannelState(index) {
   return {
     index,
+    name: `Channel ${index + 1}`,
+    color: TRACK_ACCENTS[index % TRACK_ACCENTS.length],
     volumeDb: 0.0,
     volume: 1.0,
     pan: 0.5,
@@ -85,6 +183,11 @@ class MiniDawWebApp {
     this.masterFader = null;
     this.timeline = null;
     this.fxModal = null;
+    this._ctxMenuEl = null;
+    this.undoStack = new UndoStack({
+      maxDepth: 150,
+      onChange: () => this._syncUndoButtons(),
+    });
 
     this.audio = new MiniDawAudioClient({
       onReady: ({ backend }) => this._updateDspBadge(backend),
@@ -99,6 +202,7 @@ class MiniDawWebApp {
     this._initModals();
     this._initTransportAndExport();
     this._initKeyboardShortcuts();
+    this._syncUndoButtons();
 
     // Probe WASM availability and auto-load the synthesized 4-track demo session
     this.audio.probeBackend().then((b) => this._updateDspBadge(b));
@@ -177,7 +281,7 @@ class MiniDawWebApp {
       const accent = TRACK_ACCENTS[i];
 
       strip.innerHTML = `
-        <div class="strip-header">CHANNEL ${i + 1}</div>
+        <div class="strip-header track-hdr-interactive" title="Double-click to rename · Right-click for track color">CHANNEL ${i + 1}</div>
         <div class="strip-body">
           <div class="file-well" data-ch="${i}">
             <div class="file-well-top">
@@ -234,6 +338,7 @@ class MiniDawWebApp {
         </div>
       `;
 
+      const stripHeader = strip.querySelector('.strip-header');
       const fileWell = strip.querySelector('.file-well');
       const pickBtn = strip.querySelector('.file-pick-btn');
       const clearBtn = strip.querySelector('.file-clear-btn');
@@ -249,15 +354,25 @@ class MiniDawWebApp {
       const btnPhase = strip.querySelector('.pad-btn.phase');
       const btnRec = strip.querySelector('.pad-btn.rec');
 
+      stripHeader.addEventListener('dblclick', () => this._promptRenameTrack(i));
+      stripHeader.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        this._openTrackContextMenu(i, e.clientX, e.clientY);
+      });
+
       const insertSlots = {};
       for (const fx of FX_KEYS) {
         const slot = strip.querySelector(`.insert-slot[data-fx="${fx.key}"]`);
         insertSlots[fx.key] = slot;
         slot.querySelector('.insert-toggle').addEventListener('click', () => {
-          const fxObj = this.channels[i].fx[fx.key];
-          fxObj.enabled = !fxObj.enabled;
-          slot.classList.toggle('active', fxObj.enabled);
-          this.audio.setFxEnabled(i, this.channels[i].fx);
+          const prev = Boolean(this.channels[i].fx[fx.key].enabled);
+          const next = !prev;
+          this._applyFxEnabled(i, fx.key, next);
+          this.undoStack.push({
+            description: `Ch ${i + 1} ${fx.label} ${next ? 'On' : 'Off'}`,
+            redo: () => this._applyFxEnabled(i, fx.key, next),
+            undo: () => this._applyFxEnabled(i, fx.key, prev),
+          });
         });
         slot.querySelector('.insert-gear').addEventListener('click', () => {
           this.fxModal.open(i, fx.key, this.channels[i].fx[fx.key]);
@@ -283,11 +398,17 @@ class MiniDawWebApp {
       });
 
       // Pan slider
-      const updatePan = (val0to1) => {
-        this.channels[i].pan = val0to1;
-        panReadout.textContent = formatPanLabel(val0to1);
-        panSlider.classList.toggle('panned', Math.abs(val0to1 - 0.5) > 0.015);
-        this.audio.setChannelMix(i, this.channels[i]);
+      const updatePan = (val0to1, recordUndo = true) => {
+        const prev = this.channels[i].pan;
+        this._applyChannelPan(i, val0to1);
+        if (recordUndo && Math.abs(val0to1 - prev) > 1e-4) {
+          this.undoStack.push({
+            description: `Ch ${i + 1} Pan`,
+            mergeKey: `pan_${i}`,
+            redo: () => this._applyChannelPan(i, val0to1),
+            undo: () => this._applyChannelPan(i, prev),
+          });
+        }
       };
       panSlider.addEventListener('input', () => {
         let v = Number(panSlider.value) / 100;
@@ -295,11 +416,11 @@ class MiniDawWebApp {
           v = 0.5;
           panSlider.value = '50';
         }
-        updatePan(v);
+        updatePan(v, true);
       });
       panSlider.addEventListener('dblclick', () => {
         panSlider.value = '50';
-        updatePan(0.5);
+        updatePan(0.5, true);
       });
 
       // Peak badge click-to-clear
@@ -321,25 +442,40 @@ class MiniDawWebApp {
 
       // Pads
       btnSolo.addEventListener('click', () => {
-        this.channels[i].solo = !this.channels[i].solo;
-        btnSolo.classList.toggle('active', this.channels[i].solo);
-        this.audio.setChannelMix(i, this.channels[i]);
-        this._syncTimelineFlags();
+        const prev = this.channels[i].solo;
+        const next = !prev;
+        this._applyChannelPad(i, 'solo', next);
+        this.undoStack.push({
+          description: `Ch ${i + 1} Solo ${next ? 'On' : 'Off'}`,
+          redo: () => this._applyChannelPad(i, 'solo', next),
+          undo: () => this._applyChannelPad(i, 'solo', prev),
+        });
       });
       btnMute.addEventListener('click', () => {
-        this.channels[i].mute = !this.channels[i].mute;
-        btnMute.classList.toggle('active', this.channels[i].mute);
-        this.audio.setChannelMix(i, this.channels[i]);
-        this._syncTimelineFlags();
+        const prev = this.channels[i].mute;
+        const next = !prev;
+        this._applyChannelPad(i, 'mute', next);
+        this.undoStack.push({
+          description: `Ch ${i + 1} Mute ${next ? 'On' : 'Off'}`,
+          redo: () => this._applyChannelPad(i, 'mute', next),
+          undo: () => this._applyChannelPad(i, 'mute', prev),
+        });
       });
       btnPhase.addEventListener('click', () => {
-        this.channels[i].polarityInvert = !this.channels[i].polarityInvert;
-        btnPhase.classList.toggle('active', this.channels[i].polarityInvert);
-        this.audio.setChannelMix(i, this.channels[i]);
+        const prev = this.channels[i].polarityInvert;
+        const next = !prev;
+        this._applyChannelPad(i, 'polarityInvert', next);
+        this.undoStack.push({
+          description: `Ch ${i + 1} Phase ${next ? 'Invert' : 'Normal'}`,
+          redo: () => this._applyChannelPad(i, 'polarityInvert', next),
+          undo: () => this._applyChannelPad(i, 'polarityInvert', prev),
+        });
       });
       btnRec.addEventListener('click', () => this._openDesktopCta());
 
       this.chDom.push({
+        strip,
+        stripHeader,
         pickBtn,
         clearBtn,
         fileMeta,
@@ -365,14 +501,21 @@ class MiniDawWebApp {
     this.masterMeter = new LevelMeterCanvas(document.getElementById('masterMeterCanvas'), {
       stereo: true,
     });
+    this._masterFaderBadge = masterFaderBadge;
     this.masterFader = new DawFaderCanvas(document.getElementById('masterFaderCanvas'), {
       initialDb: 0.0,
       accent: '#f5c542',
       onChange: (db) => {
-        this.master.volumeDb = db;
-        this.master.gain = dbToLinear(db);
-        this._updateFaderBadge(masterFaderBadge, db);
-        this.audio.setMaster(this.master);
+        const prev = this.master.volumeDb;
+        this._applyMasterVolumeDb(db, false);
+        if (Math.abs(db - prev) > 1e-4) {
+          this.undoStack.push({
+            description: `Master Volume (${formatFaderDb(db)})`,
+            mergeKey: 'master_vol',
+            redo: () => this._applyMasterVolumeDb(db, true),
+            undo: () => this._applyMasterVolumeDb(prev, true),
+          });
+        }
       },
     });
 
@@ -392,9 +535,14 @@ class MiniDawWebApp {
     refreshLimiterLabel();
 
     btnLimiter.addEventListener('click', () => {
-      this.master.limiterEnabled = !this.master.limiterEnabled;
-      refreshLimiterLabel();
-      this.audio.setMaster(this.master);
+      const prev = this.master.limiterEnabled;
+      const next = !prev;
+      this._applyMasterLimiterEnabled(next);
+      this.undoStack.push({
+        description: `Master Limiter ${next ? 'On' : 'Off'}`,
+        redo: () => this._applyMasterLimiterEnabled(next),
+        undo: () => this._applyMasterLimiterEnabled(prev),
+      });
     });
 
     btnLimiterGear.addEventListener('click', () => {
@@ -445,12 +593,22 @@ class MiniDawWebApp {
 
   _initModals() {
     this.fxModal = new FxModalController({
-      onParamChange: (ch, fxKey, stateObj) => {
+      onParamChange: (ch, fxKey, stateObj, prevObj) => {
+        const nextSnap = { ...stateObj };
         if (ch === 'master') {
           this._refreshLimiterLabel();
           this.audio.setMaster(this.master);
         } else {
           this.audio.setFxParams(ch, fxKey, stateObj);
+        }
+        if (prevObj) {
+          const prevSnap = { ...prevObj };
+          this.undoStack.push({
+            description: ch === 'master' ? 'Master Limiter Params' : `Ch ${ch + 1} ${fxKey} Params`,
+            mergeKey: `fx_${ch}_${fxKey}`,
+            redo: () => this._applyFxParamsSnapshot(ch, fxKey, nextSnap),
+            undo: () => this._applyFxParamsSnapshot(ch, fxKey, prevSnap),
+          });
         }
       },
     });
@@ -469,6 +627,8 @@ class MiniDawWebApp {
   }
 
   _initTransportAndExport() {
+    document.getElementById('btnUndo')?.addEventListener('click', () => this.undo());
+    document.getElementById('btnRedo')?.addEventListener('click', () => this.redo());
     document.getElementById('btnPlay').addEventListener('click', () => this.play());
     document.getElementById('btnPause').addEventListener('click', () => this.pause());
     document.getElementById('btnStop').addEventListener('click', () => this.stop());
@@ -531,9 +691,24 @@ class MiniDawWebApp {
       const inInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 
       if (e.key === 'Escape') {
+        this._closeTrackContextMenu();
         if (this.fxModal.isOpen()) this.fxModal.close();
         document.getElementById('desktopCtaBackdrop').classList.remove('open');
         return;
+      }
+
+      if ((e.metaKey || e.ctrlKey) && !inInput) {
+        const k = e.key.toLowerCase();
+        if (k === 'z' && !e.shiftKey) {
+          e.preventDefault();
+          this.undo();
+          return;
+        }
+        if ((k === 'z' && e.shiftKey) || k === 'y') {
+          e.preventDefault();
+          this.redo();
+          return;
+        }
       }
 
       if (e.code === 'Space' && !inInput) {
@@ -549,11 +724,258 @@ class MiniDawWebApp {
     });
   }
 
-  _setChannelVolumeDb(ch, db) {
+  _syncUndoButtons() {
+    const btnUndo = document.getElementById('btnUndo');
+    const btnRedo = document.getElementById('btnRedo');
+    if (btnUndo) {
+      btnUndo.disabled = !this.undoStack.canUndo;
+      btnUndo.title = this.undoStack.canUndo
+        ? `Undo ${this.undoStack.undoText} (Cmd/Ctrl+Z)`
+        : 'Undo (Cmd/Ctrl+Z)';
+    }
+    if (btnRedo) {
+      btnRedo.disabled = !this.undoStack.canRedo;
+      btnRedo.title = this.undoStack.canRedo
+        ? `Redo ${this.undoStack.redoText} (Cmd/Ctrl+Shift+Z)`
+        : 'Redo (Cmd/Ctrl+Shift+Z)';
+    }
+  }
+
+  undo() {
+    const desc = this.undoStack.undo();
+    if (desc) this._setStatus(`Undid: ${desc}`);
+  }
+
+  redo() {
+    const desc = this.undoStack.redo();
+    if (desc) this._setStatus(`Redid: ${desc}`);
+  }
+
+  _applyChannelVolumeDb(ch, db, updateFader = true) {
     this.channels[ch].volumeDb = db;
     this.channels[ch].volume = dbToLinear(db);
+    if (updateFader && this.chFaders[ch]) {
+      this.chFaders[ch].setDb(db, false);
+    }
     this._updateFaderBadge(this.chDom[ch].faderBadge, db);
     this.audio.setChannelMix(ch, this.channels[ch]);
+  }
+
+  _applyMasterVolumeDb(db, updateFader = true) {
+    this.master.volumeDb = db;
+    this.master.gain = dbToLinear(db);
+    if (updateFader && this.masterFader) {
+      this.masterFader.setDb(db, false);
+    }
+    if (this._masterFaderBadge) {
+      this._updateFaderBadge(this._masterFaderBadge, db);
+    }
+    this.audio.setMaster(this.master);
+  }
+
+  _applyMasterLimiterEnabled(enabled) {
+    this.master.limiterEnabled = Boolean(enabled);
+    this._refreshLimiterLabel?.();
+    this.audio.setMaster(this.master);
+  }
+
+  _applyChannelPan(ch, val0to1) {
+    this.channels[ch].pan = val0to1;
+    const dom = this.chDom[ch];
+    dom.panSlider.value = String(Math.round(val0to1 * 100));
+    dom.panReadout.textContent = formatPanLabel(val0to1);
+    dom.panSlider.classList.toggle('panned', Math.abs(val0to1 - 0.5) > 0.015);
+    this.audio.setChannelMix(ch, this.channels[ch]);
+  }
+
+  _applyChannelPad(ch, key, enabled) {
+    this.channels[ch][key] = Boolean(enabled);
+    const dom = this.chDom[ch];
+    if (key === 'solo') dom.btnSolo.classList.toggle('active', Boolean(enabled));
+    else if (key === 'mute') dom.btnMute.classList.toggle('active', Boolean(enabled));
+    else if (key === 'polarityInvert') dom.btnPhase.classList.toggle('active', Boolean(enabled));
+    this.audio.setChannelMix(ch, this.channels[ch]);
+    if (key === 'solo' || key === 'mute') this._syncTimelineFlags();
+  }
+
+  _applyFxEnabled(ch, fxKey, enabled) {
+    this.channels[ch].fx[fxKey].enabled = Boolean(enabled);
+    this.chDom[ch].insertSlots[fxKey].classList.toggle('active', Boolean(enabled));
+    this.audio.setFxEnabled(ch, this.channels[ch].fx);
+  }
+
+  _applyFxParamsSnapshot(ch, fxKey, snap) {
+    if (ch === 'master') {
+      Object.assign(this.master, { ceilingDb: snap.ceilingDb, releaseMs: snap.releaseMs });
+      this._refreshLimiterLabel?.();
+      this.audio.setMaster(this.master);
+    } else {
+      Object.assign(this.channels[ch].fx[fxKey], snap);
+      this.audio.setFxParams(ch, fxKey, this.channels[ch].fx[fxKey]);
+    }
+    this.fxModal?.syncFromState(ch, fxKey);
+  }
+
+  _applyTrackName(ch, name) {
+    const clean = (name || '').trim() || `Channel ${ch + 1}`;
+    this.channels[ch].name = clean;
+    this.chDom[ch].stripHeader.textContent = clean.toUpperCase();
+    this.timeline?.setTrackName(ch, clean);
+  }
+
+  _applyTrackColor(ch, hexColor) {
+    const hex = /^#[0-9a-f]{6}$/i.test((hexColor || '').trim())
+      ? hexColor.trim().toLowerCase()
+      : TRACK_ACCENTS[ch];
+    this.channels[ch].color = hex;
+    this.chDom[ch].strip.style.setProperty('--strip-accent', hex);
+    this.chFaders[ch]?.setAccent(hex);
+    this.timeline?.setTrackColor(ch, hex);
+  }
+
+  _promptRenameTrack(ch) {
+    const prev = this.channels[ch].name;
+    const entered = window.prompt(`Rename Channel ${ch + 1}:`, prev);
+    if (entered === null) return;
+    const next = entered.trim() || `Channel ${ch + 1}`;
+    if (next === prev) return;
+    this._applyTrackName(ch, next);
+    this.undoStack.push({
+      description: `Rename Ch ${ch + 1}`,
+      redo: () => this._applyTrackName(ch, next),
+      undo: () => this._applyTrackName(ch, prev),
+    });
+  }
+
+  _setTrackColorUndoable(ch, nextHex) {
+    const prevHex = this.channels[ch].color;
+    if ((nextHex || '').toLowerCase() === (prevHex || '').toLowerCase()) return;
+    this._applyTrackColor(ch, nextHex);
+    this.undoStack.push({
+      description: `Ch ${ch + 1} Color`,
+      redo: () => this._applyTrackColor(ch, nextHex),
+      undo: () => this._applyTrackColor(ch, prevHex),
+    });
+  }
+
+  _closeTrackContextMenu() {
+    if (this._ctxMenuEl) {
+      this._ctxMenuEl.remove();
+      this._ctxMenuEl = null;
+    }
+  }
+
+  _openTrackContextMenu(ch, clientX, clientY) {
+    this._closeTrackContextMenu();
+    const menu = document.createElement('div');
+    menu.className = 'track-ctx-menu';
+    menu.style.left = `${Math.min(window.innerWidth - 210, Math.max(8, clientX))}px`;
+    menu.style.top = `${Math.min(window.innerHeight - 190, Math.max(8, clientY))}px`;
+
+    const renameBtn = document.createElement('button');
+    renameBtn.className = 'track-ctx-item';
+    renameBtn.textContent = 'Rename Track…';
+    renameBtn.addEventListener('click', () => {
+      this._closeTrackContextMenu();
+      this._promptRenameTrack(ch);
+    });
+    menu.appendChild(renameBtn);
+
+    const sep1 = document.createElement('div');
+    sep1.className = 'track-ctx-sep';
+    menu.appendChild(sep1);
+
+    const lbl = document.createElement('div');
+    lbl.className = 'track-ctx-label';
+    lbl.textContent = 'Track Color';
+    menu.appendChild(lbl);
+
+    const grid = document.createElement('div');
+    grid.className = 'track-swatch-grid';
+    const curCol = (this.channels[ch].color || TRACK_ACCENTS[ch]).toLowerCase();
+    for (const item of TRACK_COLOR_PALETTE) {
+      const sw = document.createElement('button');
+      sw.className = 'track-swatch-btn' + (item.hex.toLowerCase() === curCol ? ' selected' : '');
+      sw.style.backgroundColor = item.hex;
+      sw.title = item.label;
+      sw.addEventListener('click', () => {
+        this._closeTrackContextMenu();
+        this._setTrackColorUndoable(ch, item.hex);
+      });
+      grid.appendChild(sw);
+    }
+    menu.appendChild(grid);
+
+    const customWrap = document.createElement('button');
+    customWrap.className = 'track-ctx-item';
+    customWrap.textContent = 'Custom Color…';
+    const colorInput = document.createElement('input');
+    colorInput.type = 'color';
+    colorInput.value = curCol;
+    colorInput.style.cssText = 'position:absolute;opacity:0;width:0;height:0;pointer-events:none;';
+    colorInput.addEventListener('change', () => {
+      this._setTrackColorUndoable(ch, colorInput.value);
+      this._closeTrackContextMenu();
+    });
+    customWrap.addEventListener('click', (e) => {
+      e.stopPropagation();
+      colorInput.click();
+    });
+    menu.append(customWrap, colorInput);
+
+    const sep2 = document.createElement('div');
+    sep2.className = 'track-ctx-sep';
+    menu.appendChild(sep2);
+
+    const resetBtn = document.createElement('button');
+    resetBtn.className = 'track-ctx-item';
+    resetBtn.textContent = 'Reset Name & Color';
+    resetBtn.addEventListener('click', () => {
+      this._closeTrackContextMenu();
+      const prevName = this.channels[ch].name;
+      const prevCol = this.channels[ch].color;
+      const defName = `Channel ${ch + 1}`;
+      const defCol = TRACK_ACCENTS[ch];
+      if (prevName === defName && prevCol.toLowerCase() === defCol.toLowerCase()) return;
+      this._applyTrackName(ch, defName);
+      this._applyTrackColor(ch, defCol);
+      this.undoStack.push({
+        description: `Reset Ch ${ch + 1} Appearance`,
+        redo: () => {
+          this._applyTrackName(ch, defName);
+          this._applyTrackColor(ch, defCol);
+        },
+        undo: () => {
+          this._applyTrackName(ch, prevName);
+          this._applyTrackColor(ch, prevCol);
+        },
+      });
+    });
+    menu.appendChild(resetBtn);
+
+    document.body.appendChild(menu);
+    this._ctxMenuEl = menu;
+
+    const dismiss = (ev) => {
+      if (!menu.contains(ev.target)) {
+        this._closeTrackContextMenu();
+        window.removeEventListener('pointerdown', dismiss, true);
+      }
+    };
+    window.addEventListener('pointerdown', dismiss, true);
+  }
+
+  _setChannelVolumeDb(ch, db) {
+    const prev = this.channels[ch].volumeDb;
+    this._applyChannelVolumeDb(ch, db, false);
+    if (Math.abs(db - prev) > 1e-4) {
+      this.undoStack.push({
+        description: `Ch ${ch + 1} Volume (${formatFaderDb(db)})`,
+        mergeKey: `ch_vol_${ch}`,
+        redo: () => this._applyChannelVolumeDb(ch, db, true),
+        undo: () => this._applyChannelVolumeDb(ch, prev, true),
+      });
+    }
   }
 
   _updateFaderBadge(el, db) {
@@ -610,7 +1032,10 @@ class MiniDawWebApp {
       this.chDom[i].btnSolo.classList.remove('active');
       this.chDom[i].btnPhase.classList.remove('active');
 
-      this.chFaders[i].setDb(stem.preset.volumeDb, true);
+      this._applyTrackName(i, `Channel ${i + 1}`);
+      this._applyTrackColor(i, TRACK_ACCENTS[i]);
+      this.chFaders[i].setDb(stem.preset.volumeDb, false);
+      this._applyChannelVolumeDb(i, stem.preset.volumeDb, false);
       ch.pan = stem.preset.pan;
       this.chDom[i].panSlider.value = String(Math.round(ch.pan * 100));
       this.chDom[i].panReadout.textContent = formatPanLabel(ch.pan);
@@ -625,6 +1050,7 @@ class MiniDawWebApp {
 
     this._syncAllStateToWorklet();
     this._refreshSessionTimeline();
+    this.undoStack.clear();
     this._setStatus('Demo Loaded — Press Play');
   }
 

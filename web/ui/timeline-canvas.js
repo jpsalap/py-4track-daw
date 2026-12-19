@@ -14,6 +14,16 @@ const TRACK_FILL_RMS = ['#8ac5ff', '#80ebb4', '#ffe184', '#c9adff'];
 const HEADER_W = 58;
 const RULER_H = 22;
 
+function lightenHex(hex, mix = 0.42) {
+  const m = /^#([0-9a-f]{6})$/i.exec((hex || '').trim());
+  if (!m) return '#8ac5ff';
+  const n = parseInt(m[1], 16);
+  const r = Math.min(255, Math.round(((n >> 16) & 255) + (255 - ((n >> 16) & 255)) * mix));
+  const g = Math.min(255, Math.round(((n >> 8) & 255) + (255 - ((n >> 8) & 255)) * mix));
+  const b = Math.min(255, Math.round((n & 255) + (255 - (n & 255)) * mix));
+  return `#${((1 << 24) | (r << 16) | (g << 8) | b).toString(16).slice(1)}`;
+}
+
 export function formatTimecode(seconds) {
   const s = Math.max(0, Math.floor(seconds || 0));
   const m = Math.floor(s / 60);
@@ -50,6 +60,9 @@ export class WaveformTimeline {
     this.onZoomChange = onZoomChange || (() => {});
 
     this.tracks = [null, null, null, null];
+    this.trackNames = ['CH 1', 'CH 2', 'CH 3', 'CH 4'];
+    this.trackAccents = [...TRACK_ACCENTS];
+    this.trackRmsColors = [...TRACK_FILL_RMS];
     this.channelFlags = [
       { mute: false, solo: false },
       { mute: false, solo: false },
@@ -74,6 +87,21 @@ export class WaveformTimeline {
     this._bindEvents();
     this.resize();
     window.addEventListener('resize', () => this.resize());
+  }
+
+  setTrackName(ch, name) {
+    if (ch < 0 || ch >= 4) return;
+    const clean = (name || '').trim();
+    const defFull = `channel ${ch + 1}`;
+    this.trackNames[ch] = !clean || clean.toLowerCase() === defFull ? `CH ${ch + 1}` : clean;
+    this.render();
+  }
+
+  setTrackColor(ch, hexColor) {
+    if (ch < 0 || ch >= 4 || !/^#[0-9a-f]{6}$/i.test((hexColor || '').trim())) return;
+    this.trackAccents[ch] = hexColor.toLowerCase();
+    this.trackRmsColors[ch] = lightenHex(hexColor, 0.42);
+    this.render();
   }
 
   refreshTheme(redraw = true) {
@@ -364,8 +392,8 @@ export class WaveformTimeline {
     // 4 Track lanes
     for (let ch = 0; ch < 4; ch++) {
       const y0 = RULER_H + ch * laneH;
-      const accent = TRACK_ACCENTS[ch];
-      const rmsColor = TRACK_FILL_RMS[ch];
+      const accent = this.trackAccents[ch] || TRACK_ACCENTS[ch];
+      const rmsColor = this.trackRmsColors[ch] || TRACK_FILL_RMS[ch];
       const tr = this.tracks[ch];
       const flag = this.channelFlags[ch] || { mute: false, solo: false };
       const dimmed = flag.mute || (anySolo && !flag.solo);
@@ -389,7 +417,9 @@ export class WaveformTimeline {
       ctx.font = '700 10.5px -apple-system, BlinkMacSystemFont, sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(`CH ${ch + 1}`, HEADER_W * 0.5 + 1, y0 + laneH * 0.5);
+      const rawLabel = this.trackNames[ch] || `CH ${ch + 1}`;
+      const displayLabel = rawLabel.length > 7 ? `${rawLabel.slice(0, 6)}…` : rawLabel;
+      ctx.fillText(displayLabel, HEADER_W * 0.5 + 1, y0 + laneH * 0.5);
 
       // Lane divider
       ctx.strokeStyle = cHdrBorder;

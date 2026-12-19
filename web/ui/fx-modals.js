@@ -101,9 +101,10 @@ export class FxModalController {
     this.btnReset.addEventListener('click', () => {
       if (!this.activeTarget) return;
       const spec = FX_SPECS[this.activeTarget.fxKey];
+      const prev = { ...this.activeTarget.stateObj };
       Object.assign(this.activeTarget.stateObj, spec.defaults);
       this._renderSliders();
-      this.onParamChange(this.activeTarget.ch, this.activeTarget.fxKey, this.activeTarget.stateObj);
+      this.onParamChange(this.activeTarget.ch, this.activeTarget.fxKey, this.activeTarget.stateObj, prev);
     });
   }
 
@@ -125,6 +126,12 @@ export class FxModalController {
 
   isOpen() {
     return this.backdrop.classList.contains('open');
+  }
+
+  syncFromState(ch, fxKey) {
+    if (this.isOpen() && this.activeTarget && this.activeTarget.ch === ch && this.activeTarget.fxKey === fxKey) {
+      this._renderSliders();
+    }
   }
 
   _renderSliders() {
@@ -155,18 +162,20 @@ export class FxModalController {
       slider.title = 'Double-click to reset default';
 
       slider.addEventListener('input', () => {
+        const prev = { ...stateObj };
         const v = Number(slider.value);
         stateObj[p.key] = v;
         valSpan.textContent = p.fmt(v);
-        this.onParamChange(ch, fxKey, stateObj);
+        this.onParamChange(ch, fxKey, stateObj, prev);
       });
 
       slider.addEventListener('dblclick', () => {
+        const prev = { ...stateObj };
         const defVal = spec.defaults[p.key];
         stateObj[p.key] = defVal;
         slider.value = String(defVal);
         valSpan.textContent = p.fmt(defVal);
-        this.onParamChange(ch, fxKey, stateObj);
+        this.onParamChange(ch, fxKey, stateObj, prev);
       });
 
       row.append(head, slider);

@@ -106,6 +106,86 @@ body {
   border-color: var(--border-master);
 }
 
+.top-btn:disabled {
+  opacity: 0.42;
+  cursor: default;
+  pointer-events: none;
+}
+
+.strip-header.track-hdr-interactive {
+  cursor: pointer;
+}
+
+.track-ctx-menu {
+  position: fixed;
+  z-index: 9999;
+  min-width: 196px;
+  padding: 6px;
+  border-radius: 6px;
+  background: #162534;
+  border: 1px solid #3f5f7d;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);
+  color: #f0f6fc;
+  font-size: 11px;
+}
+
+.track-ctx-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: #f0f6fc;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+
+.track-ctx-item:hover {
+  background: #24405a;
+}
+
+.track-ctx-sep {
+  height: 1px;
+  margin: 5px 2px;
+  background: #2e4963;
+}
+
+.track-ctx-label {
+  padding: 2px 8px 5px;
+  color: #9cb8d1;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.track-swatch-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+  padding: 2px 8px 6px;
+}
+
+.track-swatch-btn {
+  width: 24px;
+  height: 20px;
+  border-radius: 4px;
+  border: 1.5px solid rgba(255, 255, 255, 0.25);
+  cursor: pointer;
+  padding: 0;
+}
+
+.track-swatch-btn:hover,
+.track-swatch-btn.selected {
+  border-color: #ffffff;
+  transform: scale(1.06);
+}
+
 .top-btn.active {
   background: #245994;
   border-color: #63b3ed;

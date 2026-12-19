@@ -13,13 +13,14 @@ A desktop 4-track multitrack recorder, real-time DSP mixer, and DAW-style arrang
 
 ## Architecture Evolution
 
-| Subsystem | 2019 Baseline | 2026 PySide6 / Qt 6 Architecture (`v2.2`) |
+| Subsystem | 2019 Baseline | 2026 PySide6 / Qt 6 Architecture (`v2.3`) |
 | :--- | :--- | :--- |
-| **GUI Framework** | Legacy Tkinter with PNG buttons & macOS Aqua workarounds | **PySide6 (Qt 6)** with modular `ui/` widgets, switchable **Studio Dark** & **Classic Blue (v1.3)** themes (`themes.py`), Retina/HiDPI `QPainter` rendering, Audio Device/Buffer menu, and resizable `QSplitter` layout |
+| **GUI Framework** | Legacy Tkinter with PNG buttons & macOS Aqua workarounds | **PySide6 (Qt 6)** with modular `ui/` widgets, switchable **Studio Dark** & **Classic Blue (v1.3)** themes (`themes.py`), customizable track names & colors, Retina/HiDPI `QPainter` rendering, Audio Device/Buffer menu, and resizable `QSplitter` layout |
+| **Project & Editing** | Session lost on exit; no undo | Versioned `.mdaw` JSON project save/load (`project/`), relative audio paths, **Collect All Audio**, automatic rotating backups & 60 s autosave, **Missing Audio File Recovery**, recent projects menu, unsaved-changes prompts, and drag-merged **Undo / Redo** (`Cmd/Ctrl+Z`) |
 | **DSP Effects** | Incomplete, copy-pasted stubs with broken popups | Independent, thread-safe per-channel DSP processors (`Compressor`, `Chorus`, `Tremolo`, `Delay` with `tanh` feedback saturation) + stereo-linked `MasterLimiterProcessor` (`-0.3 dBFS`), with floating `QDialog` editors (`EffectDialogBase`) |
 | **DSP Acceleration** | Pure-Python sample loops only | Universal `x86_64+arm64` `-O3` C99 DSP library (`dsp_accel.c` → `libminidaw_dsp.dylib`) via stdlib `ctypes` + 4-core parallel offline FX, with automatic NumPy & pure-Python fallbacks |
 | **Audio I/O & Resampling** | Legacy Python `<3.9` calls and rigid WAV assumptions | 64-bit float internal summing, stdlib universal `wav_io.py` (8/16/24/32-bit PCM & 32/64-bit IEEE Float WAV), Blackman-windowed sinc resampling, `paFloat32`/`paInt16` output, selectable `128`–`1024`-frame buffers, and atomic `16`/`24`/`32i`/`32f` bounce with 1-LSB TPDF dithering |
-| **Concurrency & Recording** | Blocking transport calls and unsafe shared state | Lock-protected `ChannelState` snapshots, background disk read-ahead (`PrefetchChannelReaders`), bounded-queue streaming WAV recorder with float32 checkpointing & crash recovery, zipper-free gain/pan smoothing, and queued Qt `Signal` UI marshaling (`_UiBridge`) |
+| **Concurrency & Recording** | Blocking transport calls and unsafe shared state | Lock-protected `ChannelState` snapshots, non-blocking async-seek disk read-ahead (`PrefetchChannelReaders`), isolated `OverdubMonitor` worker, frozen per-session buffers, PortAudio input overflow detection, bounded-queue streaming WAV recorder with float32 checkpointing & crash recovery, zipper-free gain/pan smoothing, and queued Qt `Signal` UI marshaling (`_UiBridge`) |
 | **Transport & Overdub** | Unreliable stop/playback state and incomplete recording | Glitch-free Pause/Resume, Spacebar / Cmd shortcuts, synchronized multithreaded `_rec_worker` overdubbing with sample-rate fallback, and live recording waveform overlay |
 | **UI & Visualization** | Basic sliders and no visual feedback | Custom-painted hardware & classic DAW faders with dynamic dB scales, bipolar pan sliders, 30 FPS resize-cached VU + peak-hold dBFS meters, and a zoomable (`1×`–`50×`) 4-track Peak + RMS Arrange View with drag-and-drop and pinch zoom |
 
@@ -67,8 +68,13 @@ Each of the four channels processes audio through a deterministic real-time sign
   * `engine/recorder.py` — Deadlock-free bounded-queue disk recorder (`StreamingWavRecorder`), periodic float32 header checkpointing, and interrupted recording recovery (`find_recoverable_recordings()`, `recover_recording_to_path()`).
   * `engine/resampler.py` — Continuous phase-accurate streaming WAV reader (`StreamingWavReader`) with Blackman-windowed sinc resampling (automatic anti-aliasing cutoff on downsampling, C99 + NumPy + Pure Python) and dual-layer Peak + RMS waveform extraction.
   * `engine/tails.py` — Unified Delay & Chorus tail ring-out duration and continuous-silence cycle calculations.
-  * `engine/transport.py` — Background disk read-ahead playback (`PrefetchChannelReaders`), channel handle lifecycle, `TailTracker`, and C99-accelerated mono input metering (`compute_input_meters()`).
-* **`ui/`** (re-exported via **`ui_widgets.py`**) — Modular HiDPI `QPainter` DAW controls (`ui/common.py`, `ui/meters.py`, `ui/faders.py`, `ui/controls.py`, `ui/timeline.py`): `WaveformTimeline`, `ChannelMeter` (resize-cached gradients), `PeakReadout`, `DawFader` + `FaderWithScale`, `PanSlider`, `InsertSlotWidget`, `TogglePadButton`, `TransportButton`, and `ChannelFileWell`.
+  * `engine/transport.py` — Background disk read-ahead playback with non-blocking async seek (`PrefetchChannelReaders`), isolated overdub monitoring (`OverdubMonitor`), input overflow detection (`is_input_overflow_error`), channel handle lifecycle, `TailTracker`, and C99-accelerated mono input metering (`compute_input_meters()`).
+* **`project/`** — Headless, Qt-free project persistence & undo/redo package:
+  * `project/model.py` — Versioned `ProjectModel` (`format_version = 1`), track/effect/master/export dataclasses, and live engine capture/apply helpers.
+  * `project/serializer.py` — Atomic `.mdaw` JSON save/load, portable relative audio paths, schema validation, and missing-audio folder search (`search_folder_for_missing()`).
+  * `project/bundle.py` — Rotating pre-save backups in `Backups/`, periodic atomic autosaves (`write_autosave()`), and deduplicated **Collect All Audio** (`collect_all_audio()`).
+  * `project/history.py` — Pure-Python `UndoManager` & `EditCommand` stack with time-windowed coalescing for continuous fader/pan/FX drags and clean-state tracking.
+* **`ui/`** (re-exported via **`ui_widgets.py`**) — Modular HiDPI `QPainter` DAW controls (`ui/common.py`, `ui/meters.py`, `ui/faders.py`, `ui/controls.py`, `ui/timeline.py`, `ui/project_dialogs.py`): `WaveformTimeline`, `ChannelMeter` (resize-cached gradients), `PeakReadout`, `DawFader` + `FaderWithScale`, `PanSlider`, `InsertSlotWidget`, `TogglePadButton`, `TransportButton`, `ChannelFileWell`, and `MissingAudioDialog`.
 * **`window.py`** — Main PySide6 `QMainWindow` DAW console, Audio Device & Buffer Size menu (`QSettings` persisted), PyAudio stream lifecycle, recording recovery dialog, asynchronous non-blocking recording shutdown, `_UiBridge` queued signal dispatcher, and meter/playhead loop.
 * **`fx_dialog_base.py`** — Shared dark-studio `QDialog` base (`EffectDialogBase`) and `FloatSlider` with double-click default reset for all DSP popups.
 * **`Compressor.py` / `Chorus.py` / `Tremolo.py` / `Delay.py` / `MasterLimiter.py`** — Independent headless-importable DSP processors (including `tanh` soft-clipped Delay feedback saturation above unity) and floating PySide6 parameter dialogs.
@@ -139,7 +145,8 @@ To prevent audio dropouts and GUI freezes on macOS:
 ```text
 .
 ├── engine/            # Headless Qt-free audio engine (buffers, channel, devices, exporter, mixer, recorder, resampler, tails, transport)
-├── ui/                # Modular PySide6 QPainter widgets (common, meters, faders, controls, timeline)
+├── project/           # Headless project save/load (.mdaw), backups, Collect All Audio & Undo/Redo history
+├── ui/                # Modular PySide6 QPainter widgets & dialogs (common, meters, faders, controls, timeline, project_dialogs)
 ├── ui_widgets.py      # Backward-compatible facade re-exporting ui/*
 ├── window.py          # Main PySide6 DAW console, Audio menu, transport, recovery UI & async shutdown
 ├── fx_dialog_base.py  # Shared PySide6 parameter dialog & FloatSlider for DSP effects
@@ -156,6 +163,7 @@ To prevent audio dropouts and GUI freezes on macOS:
 ├── tests/             # Automated unit, DSP parity, WAV I/O, bounce, prefetch & recovery test suite
 ├── web/               # Static WASM + AudioWorklet interactive web demo (GitHub Pages)
 ├── requirements.txt   # Python dependencies (PySide6-Essentials, pyaudio)
+├── CHANGELOG.md       # Versioned release notes (also used by GitHub Release automation)
 └── Mini-DAW.spec      # PyInstaller macOS .app bundle specification
 ```
 

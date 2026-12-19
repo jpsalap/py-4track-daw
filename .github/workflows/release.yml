@@ -197,11 +197,64 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout repository (for CHANGELOG.md)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref || inputs.release_tag }}
+
       - name: Download macOS build artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
+
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          tag = os.environ["TAG"].strip()
+          tag_bare = tag.lstrip("v")
+          changelog = pathlib.Path("CHANGELOG.md")
+          notes = ""
+          title = f"Mini-DAW {tag} — Qt 6 Edition"
+
+          if changelog.is_file():
+              lines = changelog.read_text(encoding="utf-8").splitlines()
+              hdr_re = re.compile(
+                  r"^##\s+\[?v?" + re.escape(tag_bare) + r"\]?(?:\s*[—–-]\s*(.+))?\s*$"
+              )
+              capturing = False
+              captured = []
+              for line in lines:
+                  if not capturing:
+                      m = hdr_re.match(line.strip())
+                      if m:
+                          capturing = True
+                          subtitle = (m.group(1) or "").strip()
+                          if subtitle:
+                              title = f"Mini-DAW {tag} — {subtitle}"
+                  else:
+                      if line.startswith("## "):
+                          break
+                      captured.append(line)
+              while captured and captured[-1].strip() in ("", "---"):
+                  captured.pop()
+              while captured and not captured[0].strip():
+                  captured.pop(0)
+              notes = "\n".join(captured).strip()
+
+          if notes:
+              pathlib.Path("release-notes.md").write_text(notes + "\n", encoding="utf-8")
+              print(f"Extracted {len(notes.splitlines())} lines of release notes for {tag}")
+          else:
+              print(f"No CHANGELOG.md entry found for {tag}; will fall back to --generate-notes")
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_f:
+              env_f.write(f"RELEASE_TITLE={title}\n")
+          PY
 
       - name: Upload assets to GitHub Release
         env:
@@ -215,10 +268,24 @@ jobs:
           ls -lh release-assets/
           if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "${TAG}" release-assets/*.zip --clobber --repo "${GITHUB_REPOSITORY}"
+            if [ -s release-notes.md ]; then
+              gh release edit "${TAG}" \
+                --repo "${GITHUB_REPOSITORY}" \
+                --title "${RELEASE_TITLE}" \
+                --notes-file release-notes.md
+            fi
           else
-            gh release create "${TAG}" release-assets/*.zip \
-              --repo "${GITHUB_REPOSITORY}" \
-              --title "Mini-DAW ${TAG} — Qt 6 Edition" \
-              --generate-notes \
-              --latest
+            if [ -s release-notes.md ]; then
+              gh release create "${TAG}" release-assets/*.zip \
+                --repo "${GITHUB_REPOSITORY}" \
+                --title "${RELEASE_TITLE}" \
+                --notes-file release-notes.md \
+                --latest
+            else
+              gh release create "${TAG}" release-assets/*.zip \
+                --repo "${GITHUB_REPOSITORY}" \
+                --title "${RELEASE_TITLE}" \
+                --generate-notes \
+                --latest
+            fi
           fi

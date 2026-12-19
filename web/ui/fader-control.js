@@ -73,6 +73,13 @@ export class DawFaderCanvas {
     this.render();
   }
 
+  setAccent(hexColor) {
+    if (hexColor) {
+      this.accent = hexColor;
+      this.render();
+    }
+  }
+
   setDb(db, emit = false) {
     let clamped = Math.max(MIN_FADER_DB, Math.min(MAX_FADER_DB, db));
     // Gentle magnetic snap near 0.0 dB unity
