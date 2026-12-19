@@ -188,7 +188,7 @@ python3 window.py
 
 ### Running Automated Tests & Benchmarks
 
-The headless audio engine, WAV I/O, bounce, prefetch, resampler, playback/overdub worker, and recording-recovery test suite (47 tests) runs with only the Python standard library (no PySide6 or PyAudio required):
+The headless audio engine, project persistence/undo, WAV I/O, bounce, prefetch, resampler, playback/overdub worker, and recording-recovery test suite (56 tests) runs with only the Python standard library (no PySide6 or PyAudio required):
 
 ```bash
 # Run full test suite on Native C backend

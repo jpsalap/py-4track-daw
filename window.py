@@ -19,13 +19,16 @@ try:
     from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QFont, QKeySequence
     from PySide6.QtWidgets import (
         QApplication,
+        QColorDialog,
         QFileDialog,
         QFrame,
         QGridLayout,
         QHBoxLayout,
+        QInputDialog,
         QLabel,
         QLineEdit,
         QMainWindow,
+        QMenu,
         QMessageBox,
         QProgressBar,
         QProgressDialog,
@@ -42,6 +45,7 @@ except Exception as _qt_exc:
     QObject = object  # type: ignore[assignment,misc]
     QMainWindow = object  # type: ignore[assignment,misc]
     QLineEdit = object  # type: ignore[assignment,misc]
+    QLabel = object  # type: ignore[assignment,misc]
 
     def Signal(*_args, **_kwargs):  # type: ignore[no-redef]
         return None
@@ -64,6 +68,7 @@ from Tremolo import TremoloProcessor, TremoloWindow
 from wav_io import open_wav_read, open_wav_write
 
 if _PYSIDE6_IMPORT_ERROR is None:
+    from ui.project_dialogs import MissingAudioDialog
     from ui_widgets import (
         MAX_FADER_DB,
         MIN_FADER_DB,
@@ -212,6 +217,22 @@ from engine import (
     render_offline_bounce,
     resample_linear,
 )
+from project import (
+    EditCommand,
+    PROJECT_EXTENSION,
+    ProjectModel,
+    TRACK_COLOR_PALETTE,
+    UndoManager,
+    apply_effect_params_dict,
+    apply_project_to_engine,
+    capture_project_from_engine,
+    collect_all_audio,
+    get_effect_params_dict,
+    linear_to_db,
+    load_project,
+    save_project,
+    write_autosave,
+)
 
 
 class _UiBridge(QObject):
@@ -255,6 +276,19 @@ class _FocusAwareLineEdit(QLineEdit):
         super().focusOutEvent(event)
         if self._on_focus_change is not None:
             self._on_focus_change(False)
+
+
+class _ClickableHeaderLabel(QLabel):
+    """Channel strip header label supporting double-click rename and right-click menu."""
+
+    doubleClicked = Signal()
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.doubleClicked.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
 
 class _MainWindow(QMainWindow):
@@ -304,6 +338,9 @@ class _MainWindow(QMainWindow):
     def closeEvent(self, event):
         if not self._close_handled:
             if self._controller._begin_async_close_if_recording():
+                event.ignore()
+                return
+            if not self._controller._confirm_unsaved_changes():
                 event.ignore()
                 return
             self._close_handled = True
@@ -414,6 +451,19 @@ class Window:
         # 4 independent channel states
         self.channel_states = [ChannelState(i + 1) for i in range(4)]
 
+        # Project management & Undo/Redo history (v2.3)
+        self._project_path = None
+        self._project_name = "Untitled"
+        self._project_tempo = 120.0
+        self._last_ch_vol_db = [0.0, 0.0, 0.0, 0.0]
+        self._last_ch_pan = [0.5, 0.5, 0.5, 0.5]
+        self._last_master_vol_db = 0.0
+        self._undo_action = None
+        self._redo_action = None
+        self._recent_menu = None
+        self._ch_headers = []
+        self._undo_stack = UndoManager(max_depth=200, on_change=self._sync_undo_and_title)
+
         # Open effect popup windows keyed by (channel_index_0_based, effect_name)
         self._effect_windows = {}
 
@@ -498,8 +548,15 @@ class Window:
         self._build_master_bus_strip(mixer_board)
         self._build_master_panel(mixer_board)
         self.apply_theme(self._theme_key, persist=False)
+        self._sync_undo_and_title()
 
         self._last_bounce_color = "#48d18a"
+
+        # Periodic project autosave (every 60 s when dirty & idle)
+        self._autosave_timer = QTimer(self.root)
+        self._autosave_timer.setInterval(60000)
+        self._autosave_timer.timeout.connect(self._on_autosave_tick)
+        self._autosave_timer.start()
 
         # 30 FPS UI timer (33 ms) — smooth VU ballistics with minimal Python GIL overhead
         self._meter_timer = QTimer(self.root)
@@ -640,6 +697,14 @@ class Window:
                 f"border-bottom: 1px solid {hdr_bd}; "
                 f"border-top-left-radius: {hdr_r}px; border-top-right-radius: {hdr_r}px; }}"
             )
+        for hdr_widget, ch_idx in self._ch_headers:
+            accent_c = self.channel_states[ch_idx].get_color()
+            hdr_widget.setStyleSheet(
+                f"QFrame#chHeader {{ background-color: {T['bg_header']}; "
+                f"border-top: 3px solid {accent_c}; "
+                f"border-bottom: 1px solid {hdr_bd}; "
+                f"border-top-left-radius: {hdr_r}px; border-top-right-radius: {hdr_r}px; }}"
+            )
 
         ctrl_r = int(T.get("ctrl_radius", 5))
         well_bd = T.get("border_subtle", "#38546e")
@@ -698,6 +763,35 @@ class Window:
         menubar = self.root.menuBar()
 
         file_menu = menubar.addMenu("&File")
+        new_act = QAction("New Project", self.root)
+        new_act.setShortcut(QKeySequence.StandardKey.New)
+        new_act.triggered.connect(self.new_project)
+        file_menu.addAction(new_act)
+
+        open_proj_act = QAction("Open Project...", self.root)
+        open_proj_act.setShortcut(QKeySequence.StandardKey.Open)
+        open_proj_act.triggered.connect(self.open_project)
+        file_menu.addAction(open_proj_act)
+
+        self._recent_menu = file_menu.addMenu("Open Recent")
+        self._recent_menu.aboutToShow.connect(self._populate_recent_projects_menu)
+
+        file_menu.addSeparator()
+        save_act = QAction("Save Project", self.root)
+        save_act.setShortcut(QKeySequence.StandardKey.Save)
+        save_act.triggered.connect(self.save_project_current)
+        file_menu.addAction(save_act)
+
+        save_as_act = QAction("Save Project As...", self.root)
+        save_as_act.setShortcuts([QKeySequence.StandardKey.SaveAs, QKeySequence("Ctrl+Shift+S")])
+        save_as_act.triggered.connect(self.save_project_as)
+        file_menu.addAction(save_as_act)
+
+        collect_act = QAction("Collect All Audio into Project...", self.root)
+        collect_act.triggered.connect(self.collect_project_audio)
+        file_menu.addAction(collect_act)
+
+        file_menu.addSeparator()
         for idx in range(4):
             act = QAction(f"Load WAV on Channel {idx + 1}...", self.root)
             act.setShortcut(QKeySequence(f"Ctrl+{idx + 1}"))
@@ -715,6 +809,37 @@ class Window:
         exit_act.setShortcut(QKeySequence.StandardKey.Quit)
         exit_act.triggered.connect(self.on_close)
         file_menu.addAction(exit_act)
+
+        edit_menu = menubar.addMenu("&Edit")
+        self._undo_action = QAction("Undo", self.root)
+        self._undo_action.setShortcut(QKeySequence.StandardKey.Undo)
+        self._undo_action.setEnabled(False)
+        self._undo_action.triggered.connect(self.undo)
+        edit_menu.addAction(self._undo_action)
+
+        self._redo_action = QAction("Redo", self.root)
+        self._redo_action.setShortcuts(
+            [QKeySequence.StandardKey.Redo, QKeySequence("Ctrl+Shift+Z"), QKeySequence("Ctrl+Y")]
+        )
+        self._redo_action.setEnabled(False)
+        self._redo_action.triggered.connect(self.redo)
+        edit_menu.addAction(self._redo_action)
+
+        edit_menu.addSeparator()
+        tracks_menu = edit_menu.addMenu("Tracks")
+        for idx in range(4):
+            ch_sub = tracks_menu.addMenu(f"Channel {idx + 1}")
+            ren_act = QAction("Rename Track...", ch_sub)
+            ren_act.triggered.connect(lambda _c=False, c=idx: self._prompt_rename_track(c))
+            ch_sub.addAction(ren_act)
+            col_sub = ch_sub.addMenu("Track Color")
+            col_sub.aboutToShow.connect(
+                lambda m=col_sub, c=idx: (m.clear(), self._populate_track_color_submenu(m, c))
+            )
+            ch_sub.addSeparator()
+            rst_act = QAction("Reset Name & Color", ch_sub)
+            rst_act.triggered.connect(lambda _c=False, c=idx: self._reset_track_appearance(c))
+            ch_sub.addAction(rst_act)
 
         transport_menu = menubar.addMenu("&Transport")
         play_act = QAction("Play / Pause", self.root)
@@ -830,20 +955,27 @@ class Window:
             strip_layout.setContentsMargins(0, 0, 0, 8)
             strip_layout.setSpacing(0)
 
-            # Header bar with subtle track-color top accent
+            # Header bar with subtle track-color top accent (double-click to rename, right-click for color/menu)
             header = QFrame(strip)
             header.setObjectName("chHeader")
             header.setFixedHeight(32)
-            self._themed_headers.append((header, "chHeader", accent))
+            header.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            header.customContextMenuRequested.connect(
+                lambda pos, c=idx, hdr=header: self._open_track_header_menu(c, hdr.mapToGlobal(pos))
+            )
+            self._ch_headers.append((header, idx))
             header.setStyleSheet(
                 f"QFrame#chHeader {{ background-color: {T['bg_header']}; border-top: 3px solid {accent}; "
                 "border-bottom: 1px solid #2e4963; border-top-left-radius: 5px; border-top-right-radius: 5px; }"
             )
             hdr_layout = QHBoxLayout(header)
             hdr_layout.setContentsMargins(8, 0, 8, 0)
-            hdr_lbl = QLabel(f"CHANNEL {ch_num}", header)
+            hdr_lbl = _ClickableHeaderLabel(f"CHANNEL {ch_num}", header)
             hdr_lbl.setProperty("class", "stripTitle")
             hdr_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            hdr_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+            hdr_lbl.setToolTip("Double-click to rename · Right-click for track color")
+            hdr_lbl.doubleClicked.connect(lambda c=idx: self._prompt_rename_track(c))
             hdr_layout.addWidget(hdr_lbl)
             strip_layout.addWidget(header)
 
@@ -955,19 +1087,19 @@ class Window:
                 "S  Solo", "#f5c542", "#332c19", "#473d22", "#fae08c", "#7a662b",
                 "#dba316", "#1c1400", "#fff1ad", parent=body,
             )
-            solo_pad.toggled.connect(lambda en, c=idx: self.channel_states[c].set_solo(en))
+            solo_pad.toggled.connect(lambda en, c=idx: self._on_solo_toggle(c, en))
 
             mute_pad = TogglePadButton(
                 "M  Mute", "#f27a30", "#382319", "#4d2f21", "#ffa873", "#804a2c",
                 "#d95516", "#ffffff", "#ffc6a3", parent=body,
             )
-            mute_pad.toggled.connect(lambda en, c=idx: self.channel_states[c].set_mute(en))
+            mute_pad.toggled.connect(lambda en, c=idx: self._on_mute_toggle(c, en))
 
             pol_pad = TogglePadButton(
                 "Ø  Phase", "#a375ff", "#2b2142", "#3b2d5c", "#d1b3ff", "#614994",
                 "#7242d6", "#ffffff", "#dec9ff", parent=body,
             )
-            pol_pad.toggled.connect(lambda en, c=idx: self.channel_states[c].set_polarity_invert(en))
+            pol_pad.toggled.connect(lambda en, c=idx: self._on_polarity_toggle(c, en))
 
             rec_pad = TogglePadButton(
                 "●  Rec", "#f24957", "#3a1c22", "#52252e", "#ff8c96", "#853743",
@@ -994,8 +1126,11 @@ class Window:
             self._rec_pad_modes.append(rec_pad.set_flash_mode)
             self._ch_widgets.append(
                 {
+                    "header": header,
+                    "hdr_lbl": hdr_lbl,
                     "file_well": file_well,
                     "fx_slots": fx_slots,
+                    "pan_lbl": pan_lbl,
                     "pan_slider": pan_slider,
                     "vol_fader": fader_with_scale.fader,
                     "fader_with_scale": fader_with_scale,
@@ -1594,10 +1729,19 @@ class Window:
 
     def _on_master_limiter_toggle(self, enabled):
         flag = bool(enabled)
+        prev = self._get_master_limiter_enabled()
         if flag and hasattr(self, "_master_limiter"):
             self._master_limiter.reset()
         with self._master_lock:
             self._master_limiter_enabled = flag
+        if hasattr(self, "_undo_stack") and not self._undo_stack.is_replaying and flag != prev:
+            self._undo_stack.push(
+                EditCommand(
+                    f"Master Limiter {'On' if flag else 'Off'}",
+                    apply_fn=lambda v=flag: self._apply_master_limiter_ui(v),
+                    undo_fn=lambda v=prev: self._apply_master_limiter_ui(v),
+                )
+            )
 
     def _set_name_focus_filter(self, active):
         """Install/remove the global focus-release event filter only while nameBox is focused."""
@@ -1760,10 +1904,26 @@ class Window:
         )
 
     def _on_master_vol_change(self, db):
-        gain = db_to_linear(db)
+        new_db = float(db)
+        old_db = getattr(self, "_last_master_vol_db", 0.0)
+        self._last_master_vol_db = new_db
+        gain = db_to_linear(new_db)
         with self._master_lock:
             self._master_volume = gain
-        self.master_vol_badge.set_db_display(format_fader_db(db), db)
+        self.master_vol_badge.set_db_display(format_fader_db(new_db), new_db)
+        if (
+            hasattr(self, "_undo_stack")
+            and not self._undo_stack.is_replaying
+            and abs(new_db - old_db) > 1e-4
+        ):
+            self._undo_stack.push(
+                EditCommand(
+                    f"Master Volume ({format_fader_db(new_db)})",
+                    apply_fn=lambda v=new_db: self._apply_master_vol_ui(v),
+                    undo_fn=lambda v=old_db: self._apply_master_vol_ui(v),
+                    merge_key="master_vol",
+                )
+            )
 
     def _update_session_duration(self):
         """Recompute total session duration (max length across loaded channels) and update playhead bar."""
@@ -1913,28 +2073,339 @@ class Window:
         if label is not None:
             self._bounce_prog_lbl.setText(label)
 
-    # ---------- Slider & Effect Popup Callbacks ----------
+    # ---------- Slider, Pad, Track Appearance & Effect Popup Callbacks ----------
+
+    def _format_pan_text(self, val):
+        if abs(val - 0.5) < 0.02:
+            return "Pan: C"
+        if val < 0.5:
+            pct = int(round((0.5 - val) * 200))
+            return f"Pan: {pct}% L"
+        pct = int(round((val - 0.5) * 200))
+        return f"Pan: {pct}% R"
+
+    def _apply_channel_vol_ui(self, channel_idx, db):
+        val = float(db)
+        self._last_ch_vol_db[channel_idx] = val
+        self.channel_states[channel_idx].set_volume_db(val)
+        if channel_idx < len(self._ch_widgets):
+            cw = self._ch_widgets[channel_idx]
+            fader = cw.get("vol_fader")
+            if fader is not None:
+                fader.blockSignals(True)
+                fader.set_db(val)
+                fader.blockSignals(False)
+            badge = cw.get("vol_badge")
+            if badge is not None:
+                badge.set_db_display(format_fader_db(val), val)
+
+    def _apply_master_vol_ui(self, db):
+        val = float(db)
+        self._last_master_vol_db = val
+        with self._master_lock:
+            self._master_volume = db_to_linear(val)
+        if hasattr(self, "master_scale"):
+            self.master_scale.blockSignals(True)
+            self.master_scale.set_db(val)
+            self.master_scale.blockSignals(False)
+        if hasattr(self, "master_vol_badge"):
+            self.master_vol_badge.set_db_display(format_fader_db(val), val)
+
+    def _apply_master_limiter_ui(self, enabled):
+        flag = bool(enabled)
+        if flag and hasattr(self, "_master_limiter"):
+            self._master_limiter.reset()
+        with self._master_lock:
+            self._master_limiter_enabled = flag
+        if hasattr(self, "_master_lim_btn"):
+            self._master_lim_btn.blockSignals(True)
+            self._master_lim_btn.setChecked(flag)
+            self._master_lim_btn.blockSignals(False)
+
+    def _apply_channel_pan_ui(self, channel_idx, value):
+        val = max(0.0, min(1.0, float(value)))
+        self._last_ch_pan[channel_idx] = val
+        self.channel_states[channel_idx].set_pan(val)
+        if channel_idx < len(self._ch_widgets):
+            cw = self._ch_widgets[channel_idx]
+            slider = cw.get("pan_slider")
+            if slider is not None:
+                slider.blockSignals(True)
+                slider.set_pan(val)
+                slider.blockSignals(False)
+            lbl = cw.get("pan_lbl")
+            if lbl is not None:
+                lbl.setText(self._format_pan_text(val))
+
+    def _apply_channel_pad_ui(self, channel_idx, pad_kind, enabled):
+        flag = bool(enabled)
+        ch = self.channel_states[channel_idx]
+        widget_key = None
+        if pad_kind == "solo":
+            ch.set_solo(flag)
+            widget_key = "solo_pad"
+        elif pad_kind == "mute":
+            ch.set_mute(flag)
+            widget_key = "mute_pad"
+        elif pad_kind == "polarity":
+            ch.set_polarity_invert(flag)
+            widget_key = "pol_pad"
+        elif pad_kind == "rec":
+            ch.set_rec_armed(flag)
+            widget_key = "rec_pad"
+        if widget_key and channel_idx < len(self._ch_widgets):
+            pad = self._ch_widgets[channel_idx].get(widget_key)
+            if pad is not None:
+                pad.blockSignals(True)
+                pad.setChecked(flag)
+                pad.blockSignals(False)
+
+    def _apply_effect_enabled_ui(self, channel_idx, effect_key, enabled, open_popup=False):
+        en = bool(enabled)
+        if en and effect_key in ("delay", "chorus"):
+            self.channel_states[channel_idx].get_processor(effect_key).reset()
+        self.channel_states[channel_idx].set_effect_enabled(effect_key, en)
+        if channel_idx < len(self._ch_widgets):
+            slot = self._ch_widgets[channel_idx].get("fx_slots", {}).get(effect_key)
+            if slot is not None:
+                slot.blockSignals(True)
+                slot.set_enabled(en)
+                slot.blockSignals(False)
+        if en and open_popup:
+            self.open_effect_window(channel_idx, effect_key)
+        elif not en:
+            self._close_effect_window(channel_idx, effect_key)
+
+    def _apply_effect_params_ui(self, channel_idx, effect_key, params_dict):
+        proc = self.channel_states[channel_idx].get_processor(effect_key)
+        apply_effect_params_dict(effect_key, proc, params_dict)
+        popup = self._effect_windows.get((channel_idx, effect_key))
+        if popup is not None and popup.is_open() and hasattr(popup, "sync_from_processor"):
+            popup.sync_from_processor()
+
+    def _apply_track_name_ui(self, channel_idx, name):
+        self.channel_states[channel_idx].set_name(name)
+        clean = self.channel_states[channel_idx].get_name()
+        if channel_idx < len(self._ch_widgets):
+            hdr_lbl = self._ch_widgets[channel_idx].get("hdr_lbl")
+            if hdr_lbl is not None:
+                hdr_lbl.setText(clean.upper())
+        if hasattr(self, "timeline") and hasattr(self.timeline, "set_track_name"):
+            self.timeline.set_track_name(channel_idx, clean)
+
+    def _apply_track_color_ui(self, channel_idx, color_hex):
+        self.channel_states[channel_idx].set_color(color_hex)
+        col = self.channel_states[channel_idx].get_color()
+        if channel_idx < len(self._ch_widgets):
+            cw = self._ch_widgets[channel_idx]
+            hdr = cw.get("header")
+            if hdr is not None:
+                T = self.THEME
+                hdr_r = max(1, int(T.get("card_radius", 6)) - 1)
+                hdr_bd = T.get("border_header", "#2e4963")
+                hdr.setStyleSheet(
+                    f"QFrame#chHeader {{ background-color: {T['bg_header']}; "
+                    f"border-top: 3px solid {col}; "
+                    f"border-bottom: 1px solid {hdr_bd}; "
+                    f"border-top-left-radius: {hdr_r}px; border-top-right-radius: {hdr_r}px; }}"
+                )
+            fws = cw.get("fader_with_scale")
+            if fws is not None and hasattr(fws, "set_accent_color"):
+                fws.set_accent_color(col)
+        if hasattr(self, "timeline") and hasattr(self.timeline, "set_track_color"):
+            self.timeline.set_track_color(channel_idx, col)
+
+    def _prompt_rename_track(self, channel_idx):
+        current = self.channel_states[channel_idx].get_name()
+        new_name, ok = QInputDialog.getText(
+            self.root,
+            f"Rename Channel {channel_idx + 1}",
+            "Track name:",
+            text=current,
+        )
+        if not ok:
+            return
+        clean = str(new_name or "").strip() or f"Channel {channel_idx + 1}"
+        if clean == current:
+            return
+        self._apply_track_name_ui(channel_idx, clean)
+        self._undo_stack.push(
+            EditCommand(
+                f"Rename Ch {channel_idx + 1} to '{clean}'",
+                apply_fn=lambda c=channel_idx, n=clean: self._apply_track_name_ui(c, n),
+                undo_fn=lambda c=channel_idx, n=current: self._apply_track_name_ui(c, n),
+            )
+        )
+
+    @staticmethod
+    def _make_color_swatch_icon(hex_color):
+        from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
+
+        pm = QPixmap(12, 12)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(QColor(255, 255, 255, 110))
+        p.setBrush(QColor(hex_color))
+        p.drawRoundedRect(1, 1, 10, 10, 3, 3)
+        p.end()
+        return QIcon(pm)
+
+    def _populate_track_color_submenu(self, color_menu, channel_idx):
+        cur_col = self.channel_states[channel_idx].get_color()
+        for label, hex_col in TRACK_COLOR_PALETTE:
+            act = QAction(self._make_color_swatch_icon(hex_col), label, color_menu)
+            act.setCheckable(True)
+            act.setChecked(hex_col.lower() == cur_col.lower())
+            act.triggered.connect(
+                lambda _chk=False, c=channel_idx, hc=hex_col: self._set_track_color_undoable(c, hc)
+            )
+            color_menu.addAction(act)
+        color_menu.addSeparator()
+        custom_act = QAction("Custom Color...", color_menu)
+        custom_act.triggered.connect(lambda _chk=False, c=channel_idx: self._pick_custom_track_color(c))
+        color_menu.addAction(custom_act)
+
+    def _open_track_header_menu(self, channel_idx, global_pos):
+        menu = QMenu(self.root)
+        rename_act = QAction("Rename Track...", menu)
+        rename_act.triggered.connect(lambda _chk=False, c=channel_idx: self._prompt_rename_track(c))
+        menu.addAction(rename_act)
+
+        color_menu = menu.addMenu("Track Color")
+        self._populate_track_color_submenu(color_menu, channel_idx)
+
+        menu.addSeparator()
+        reset_act = QAction("Reset Name & Color", menu)
+        reset_act.triggered.connect(lambda _chk=False, c=channel_idx: self._reset_track_appearance(c))
+        menu.addAction(reset_act)
+        menu.exec(global_pos)
+
+    def _reset_track_appearance(self, channel_idx):
+        default_name = f"Channel {channel_idx + 1}"
+        default_col = self.TRACK_ACCENTS[channel_idx % len(self.TRACK_ACCENTS)]
+        old_name = self.channel_states[channel_idx].get_name()
+        old_col = self.channel_states[channel_idx].get_color()
+        if old_name == default_name and old_col.lower() == default_col.lower():
+            return
+
+        def _apply():
+            self._apply_track_name_ui(channel_idx, default_name)
+            self._apply_track_color_ui(channel_idx, default_col)
+
+        def _undo():
+            self._apply_track_name_ui(channel_idx, old_name)
+            self._apply_track_color_ui(channel_idx, old_col)
+
+        _apply()
+        self._undo_stack.push(
+            EditCommand(f"Reset Ch {channel_idx + 1} Appearance", apply_fn=_apply, undo_fn=_undo)
+        )
+
+    def _pick_custom_track_color(self, channel_idx):
+        from PySide6.QtGui import QColor
+
+        initial = QColor(self.channel_states[channel_idx].get_color())
+        chosen = QColorDialog.getColor(initial, self.root, f"Track Color — Channel {channel_idx + 1}")
+        if chosen.isValid():
+            self._set_track_color_undoable(channel_idx, chosen.name())
+
+    def _set_track_color_undoable(self, channel_idx, new_color):
+        old_color = self.channel_states[channel_idx].get_color()
+        if str(new_color).lower() == old_color.lower():
+            return
+        self._apply_track_color_ui(channel_idx, new_color)
+        self._undo_stack.push(
+            EditCommand(
+                f"Ch {channel_idx + 1} Color",
+                apply_fn=lambda c=channel_idx, col=new_color: self._apply_track_color_ui(c, col),
+                undo_fn=lambda c=channel_idx, col=old_color: self._apply_track_color_ui(c, col),
+            )
+        )
+
+    def _on_solo_toggle(self, channel_idx, enabled):
+        flag = bool(enabled)
+        prev = self.channel_states[channel_idx].snapshot().solo
+        self.channel_states[channel_idx].set_solo(flag)
+        if hasattr(self, "_undo_stack") and not self._undo_stack.is_replaying and flag != prev:
+            self._undo_stack.push(
+                EditCommand(
+                    f"Ch {channel_idx + 1} Solo {'On' if flag else 'Off'}",
+                    apply_fn=lambda c=channel_idx, v=flag: self._apply_channel_pad_ui(c, "solo", v),
+                    undo_fn=lambda c=channel_idx, v=prev: self._apply_channel_pad_ui(c, "solo", v),
+                )
+            )
+
+    def _on_mute_toggle(self, channel_idx, enabled):
+        flag = bool(enabled)
+        prev = self.channel_states[channel_idx].snapshot().mute
+        self.channel_states[channel_idx].set_mute(flag)
+        if hasattr(self, "_undo_stack") and not self._undo_stack.is_replaying and flag != prev:
+            self._undo_stack.push(
+                EditCommand(
+                    f"Ch {channel_idx + 1} Mute {'On' if flag else 'Off'}",
+                    apply_fn=lambda c=channel_idx, v=flag: self._apply_channel_pad_ui(c, "mute", v),
+                    undo_fn=lambda c=channel_idx, v=prev: self._apply_channel_pad_ui(c, "mute", v),
+                )
+            )
+
+    def _on_polarity_toggle(self, channel_idx, enabled):
+        flag = bool(enabled)
+        prev = self.channel_states[channel_idx].snapshot().polarity_invert
+        self.channel_states[channel_idx].set_polarity_invert(flag)
+        if hasattr(self, "_undo_stack") and not self._undo_stack.is_replaying and flag != prev:
+            self._undo_stack.push(
+                EditCommand(
+                    f"Ch {channel_idx + 1} Phase {'Invert' if flag else 'Normal'}",
+                    apply_fn=lambda c=channel_idx, v=flag: self._apply_channel_pad_ui(c, "polarity", v),
+                    undo_fn=lambda c=channel_idx, v=prev: self._apply_channel_pad_ui(c, "polarity", v),
+                )
+            )
 
     def _on_vol_change(self, channel_idx, db, badge=None):
         val = float(db)
+        old_db = self._last_ch_vol_db[channel_idx]
+        self._last_ch_vol_db[channel_idx] = val
         self.channel_states[channel_idx].set_volume_db(val)
         if badge is not None:
             badge.set_db_display(format_fader_db(val), val)
+        if (
+            hasattr(self, "_undo_stack")
+            and not self._undo_stack.is_replaying
+            and abs(val - old_db) > 1e-4
+        ):
+            self._undo_stack.push(
+                EditCommand(
+                    f"Ch {channel_idx + 1} Volume ({format_fader_db(val)})",
+                    apply_fn=lambda c=channel_idx, v=val: self._apply_channel_vol_ui(c, v),
+                    undo_fn=lambda c=channel_idx, v=old_db: self._apply_channel_vol_ui(c, v),
+                    merge_key=f"ch_vol_{channel_idx}",
+                )
+            )
 
     def _on_pan_change(self, channel_idx, value, label_widget):
         val = float(value)
+        old_pan = self._last_ch_pan[channel_idx]
+        self._last_ch_pan[channel_idx] = val
         self.channel_states[channel_idx].set_pan(val)
-        if abs(val - 0.5) < 0.02:
-            label_widget.setText("Pan: C")
-        elif val < 0.5:
-            pct = int(round((0.5 - val) * 200))
-            label_widget.setText(f"Pan: {pct}% L")
-        else:
-            pct = int(round((val - 0.5) * 200))
-            label_widget.setText(f"Pan: {pct}% R")
+        label_widget.setText(self._format_pan_text(val))
+        if (
+            hasattr(self, "_undo_stack")
+            and not self._undo_stack.is_replaying
+            and abs(val - old_pan) > 1e-4
+        ):
+            self._undo_stack.push(
+                EditCommand(
+                    f"Ch {channel_idx + 1} Pan ({self._format_pan_text(val)})",
+                    apply_fn=lambda c=channel_idx, v=val: self._apply_channel_pan_ui(c, v),
+                    undo_fn=lambda c=channel_idx, v=old_pan: self._apply_channel_pan_ui(c, v),
+                    merge_key=f"ch_pan_{channel_idx}",
+                )
+            )
 
     def _on_effect_toggle(self, channel_idx, effect_key, enabled):
         en = bool(enabled)
+        prev = bool(getattr(self.channel_states[channel_idx].snapshot(), f"{effect_key}_enabled", False))
         if en and effect_key in ("delay", "chorus"):
             self.channel_states[channel_idx].get_processor(effect_key).reset()
         self.channel_states[channel_idx].set_effect_enabled(effect_key, en)
@@ -1942,6 +2413,18 @@ class Window:
             self.open_effect_window(channel_idx, effect_key)
         else:
             self._close_effect_window(channel_idx, effect_key)
+        if hasattr(self, "_undo_stack") and not self._undo_stack.is_replaying and en != prev:
+            self._undo_stack.push(
+                EditCommand(
+                    f"Ch {channel_idx + 1} {effect_key.title()} {'On' if en else 'Off'}",
+                    apply_fn=lambda c=channel_idx, k=effect_key, v=en: self._apply_effect_enabled_ui(
+                        c, k, v, open_popup=False
+                    ),
+                    undo_fn=lambda c=channel_idx, k=effect_key, v=prev: self._apply_effect_enabled_ui(
+                        c, k, v, open_popup=False
+                    ),
+                )
+            )
 
     def open_effect_window(self, channel_idx, effect_key):
         key = (channel_idx, effect_key)
@@ -1969,6 +2452,42 @@ class Window:
             channel_num=channel_idx + 1,
             on_close=on_popup_close,
         )
+
+        def _tuple_to_dict(vals):
+            if vals is None:
+                return {}
+            if effect_key == "compressor":
+                keys = ("threshold_db", "ratio", "attack_ms", "release_ms", "makeup_db")
+            elif effect_key == "chorus":
+                keys = ("rate", "depth_ms", "base_delay_ms", "mix")
+            elif effect_key == "tremolo":
+                keys = ("rate", "depth")
+            else:
+                keys = ("delay_ms", "feedback", "mix")
+            return {k: float(v) for k, v in zip(keys, vals)}
+
+        def _on_fx_params_changed(old_tuple, new_tuple):
+            if not hasattr(self, "_undo_stack") or self._undo_stack.is_replaying:
+                return
+            old_d = _tuple_to_dict(old_tuple)
+            new_d = _tuple_to_dict(new_tuple)
+            if old_d == new_d:
+                return
+            self._undo_stack.push(
+                EditCommand(
+                    f"Ch {channel_idx + 1} {effect_key.title()} Params",
+                    apply_fn=lambda c=channel_idx, k=effect_key, p=new_d: self._apply_effect_params_ui(
+                        c, k, p
+                    ),
+                    undo_fn=lambda c=channel_idx, k=effect_key, p=old_d: self._apply_effect_params_ui(
+                        c, k, p
+                    ),
+                    merge_key=f"fx_{channel_idx}_{effect_key}",
+                )
+            )
+
+        if hasattr(popup, "set_on_params_changed"):
+            popup.set_on_params_changed(_on_fx_params_changed)
         self._effect_windows[key] = popup
 
     def _position_effect_window(self, popup):
@@ -2040,14 +2559,14 @@ class Window:
             return
         self.load_channel_file_path(channel_idx, filepath)
 
-    def load_channel_file_path(self, channel_idx, filepath):
+    def load_channel_file_path(self, channel_idx, filepath, record_undo=True):
         """Load a WAV file path directly into a channel (used by file dialog and drag-and-drop)."""
         if self._is_busy():
             self._show_info(
                 "Mixer Busy",
                 "Please stop playback, recording, or bounce before loading a new file.",
             )
-            return
+            return False
 
         try:
             with open_wav_read(filepath) as wf:
@@ -2065,8 +2584,9 @@ class Window:
                 length = int(wf.getnframes() / samplefreq)
         except Exception as exc:
             self._show_error("Error loading WAV", f"Could not open file:\n{exc}")
-            return
+            return False
 
+        prev_path = self.channel_states[channel_idx].get_filepath()
         self.channel_states[channel_idx].set_filepath(filepath)
         well = self._ch_widgets[channel_idx]["file_well"]
         well.set_file_text(os.path.basename(filepath))
@@ -2086,6 +2606,28 @@ class Window:
         self._update_session_duration()
         self._load_channel_waveform_async(channel_idx, filepath)
         self._set_status(f"Loaded Ch {channel_idx + 1}: {os.path.basename(filepath)}")
+
+        if (
+            record_undo
+            and hasattr(self, "_undo_stack")
+            and not self._undo_stack.is_replaying
+            and prev_path != filepath
+        ):
+            self._undo_stack.push(
+                EditCommand(
+                    f"Load '{os.path.basename(filepath)}' on Ch {channel_idx + 1}",
+                    apply_fn=lambda c=channel_idx, p=filepath: self._restore_channel_file_ui(c, p),
+                    undo_fn=lambda c=channel_idx, p=prev_path: self._restore_channel_file_ui(c, p),
+                )
+            )
+        return True
+
+    def _restore_channel_file_ui(self, channel_idx, filepath):
+        """Apply or clear a channel WAV path during Undo/Redo or project load without pushing undo."""
+        if filepath and os.path.isfile(filepath):
+            self.load_channel_file_path(channel_idx, filepath, record_undo=False)
+        else:
+            self._clear_channel_file_internal(channel_idx, silent=True)
 
     def _load_channel_waveform_async(self, channel_idx, filepath):
         """Extract high-resolution waveform envelope on a background thread and paint it on the Arrange view."""
@@ -2156,6 +2698,23 @@ class Window:
 
         threading.Thread(target=_worker, name=f"WaveformZoom{gen}", daemon=True).start()
 
+    def _clear_channel_file_internal(self, channel_idx, silent=False):
+        self.channel_states[channel_idx].set_filepath(None)
+        self.channel_states[channel_idx].reset_effects()
+        if channel_idx < len(self._channel_meters):
+            self._channel_meters[channel_idx].reset()
+        if channel_idx < len(self._channel_peak_readouts):
+            self._channel_peak_readouts[channel_idx].clear()
+        if channel_idx < len(self._ch_widgets):
+            well = self._ch_widgets[channel_idx]["file_well"]
+            well.set_file_text("(click or drop .wav)")
+            well.file_btn.setToolTip("Click to browse for a .wav file, or drag & drop one here")
+            well.set_meta_text("—")
+        self.timeline.clear_track(channel_idx)
+        self._update_session_duration()
+        if not silent:
+            self._set_status(f"Cleared Channel {channel_idx + 1}")
+
     def clear_channel_file(self, channel_idx):
         """Clear the loaded WAV file from a channel without needing to load another."""
         if self._is_busy():
@@ -2165,20 +2724,358 @@ class Window:
             )
             return
 
-        if not self.channel_states[channel_idx].get_filepath():
+        prev_path = self.channel_states[channel_idx].get_filepath()
+        if not prev_path:
             return
 
-        self.channel_states[channel_idx].set_filepath(None)
-        self.channel_states[channel_idx].reset_effects()
-        self._channel_meters[channel_idx].reset()
-        self._channel_peak_readouts[channel_idx].clear()
-        well = self._ch_widgets[channel_idx]["file_well"]
-        well.set_file_text("(click or drop .wav)")
-        well.file_btn.setToolTip("Click to browse for a .wav file, or drag & drop one here")
-        well.set_meta_text("—")
-        self.timeline.clear_track(channel_idx)
-        self._update_session_duration()
-        self._set_status(f"Cleared Channel {channel_idx + 1}")
+        self._clear_channel_file_internal(channel_idx, silent=False)
+        if hasattr(self, "_undo_stack") and not self._undo_stack.is_replaying:
+            self._undo_stack.push(
+                EditCommand(
+                    f"Clear Ch {channel_idx + 1} Audio",
+                    apply_fn=lambda c=channel_idx: self._clear_channel_file_internal(c, silent=True),
+                    undo_fn=lambda c=channel_idx, p=prev_path: self._restore_channel_file_ui(c, p),
+                )
+            )
+
+    # ---------- Project Management (v2.3) & Undo/Redo ----------
+
+    def _sync_undo_and_title(self):
+        if self._closing:
+            return
+        stack = getattr(self, "_undo_stack", None)
+        if stack is None:
+            return
+        if self._undo_action is not None:
+            self._undo_action.setEnabled(stack.can_undo)
+            self._undo_action.setText(f"Undo {stack.undo_text}" if stack.can_undo else "Undo")
+        if self._redo_action is not None:
+            self._redo_action.setEnabled(stack.can_redo)
+            self._redo_action.setText(f"Redo {stack.redo_text}" if stack.can_redo else "Redo")
+        if hasattr(self, "root") and hasattr(self.root, "setWindowTitle"):
+            proj_title = self._project_name or "Untitled"
+            dirty_mark = "*" if not stack.is_clean else ""
+            self.root.setWindowTitle(f"Mini-DAW — {proj_title}{dirty_mark}")
+
+    def undo(self):
+        if self._is_busy():
+            self._set_status("Stop playback/recording before undoing")
+            return
+        desc = self._undo_stack.undo()
+        if desc:
+            self._set_status(f"Undid: {desc}")
+
+    def redo(self):
+        if self._is_busy():
+            self._set_status("Stop playback/recording before redoing")
+            return
+        desc = self._undo_stack.redo()
+        if desc:
+            self._set_status(f"Redid: {desc}")
+
+    def _get_recent_projects(self):
+        if not hasattr(self, "_settings"):
+            return []
+        raw = self._settings.value("project/recent_files", [])
+        if isinstance(raw, str):
+            items = [raw] if raw else []
+        elif isinstance(raw, (list, tuple)):
+            items = [str(p) for p in raw if p]
+        else:
+            items = []
+        seen = set()
+        cleaned = []
+        for p in items:
+            ap = os.path.abspath(p)
+            if ap not in seen:
+                seen.add(ap)
+                cleaned.append(ap)
+        return cleaned[:10]
+
+    def _record_recent_project(self, filepath):
+        if not hasattr(self, "_settings") or not filepath:
+            return
+        ap = os.path.abspath(filepath)
+        recent = [p for p in self._get_recent_projects() if p != ap]
+        recent.insert(0, ap)
+        self._settings.setValue("project/recent_files", recent[:10])
+
+    def _clear_recent_projects(self):
+        if hasattr(self, "_settings"):
+            self._settings.setValue("project/recent_files", [])
+        self._set_status("Cleared recent projects")
+
+    def _populate_recent_projects_menu(self):
+        if self._recent_menu is None:
+            return
+        self._recent_menu.clear()
+        recent = self._get_recent_projects()
+        if not recent:
+            empty_act = QAction("(No Recent Projects)", self._recent_menu)
+            empty_act.setEnabled(False)
+            self._recent_menu.addAction(empty_act)
+            return
+        for path in recent:
+            exists = os.path.isfile(path)
+            label = os.path.basename(path) + ("" if exists else " (missing)")
+            act = QAction(label, self._recent_menu)
+            act.setToolTip(path)
+            act.setEnabled(exists)
+            act.triggered.connect(lambda _c=False, p=path: self.open_project_path(p))
+            self._recent_menu.addAction(act)
+        self._recent_menu.addSeparator()
+        clear_act = QAction("Clear Recent Projects", self._recent_menu)
+        clear_act.triggered.connect(self._clear_recent_projects)
+        self._recent_menu.addAction(clear_act)
+
+    def export_project_model(self):
+        """Capture the current live mixer, FX, timeline, and export settings as a ProjectModel."""
+        with self._seek_lock:
+            playhead_sec = self._playhead_sec
+        mix_name = self.nameBox.text().strip() if hasattr(self, "nameBox") else ""
+        return capture_project_from_engine(
+            channel_states=self.channel_states,
+            master_volume=self._get_master_volume(),
+            master_limiter_enabled=self._get_master_limiter_enabled(),
+            master_limiter=getattr(self, "_master_limiter", None),
+            playhead_sec=playhead_sec,
+            sample_rate=self.rate,
+            tempo=getattr(self, "_project_tempo", 120.0),
+            name=getattr(self, "_project_name", "Untitled"),
+            mix_name=mix_name,
+            bounce_bitdepth=getattr(self, "bounce_bitdepth", 16),
+            bounce_sample_format=getattr(self, "bounce_sample_format", "pcm"),
+            bounce_dither=getattr(self, "bounce_dither", True),
+            rec_bitdepth=getattr(self, "rec_bitdepth", 16),
+            rec_sample_format=getattr(self, "rec_sample_format", "pcm"),
+        )
+
+    def import_project_model(self, project, resolved_paths=None):
+        """Apply a ProjectModel onto the audio engine and synchronize all mixer/timeline UI widgets."""
+        for key in list(getattr(self, "_effect_windows", {}).keys()):
+            self._close_effect_window(*key)
+
+        master_gain, lim_enabled = apply_project_to_engine(
+            project,
+            self.channel_states,
+            master_limiter=getattr(self, "_master_limiter", None),
+            resolved_paths=resolved_paths,
+        )
+        self._project_name = project.name or "Untitled"
+        self._project_tempo = float(project.tempo)
+        self.rate = int(project.sample_rate) if int(project.sample_rate) > 0 else self.rate
+
+        # Export / Recording preferences
+        self.bounce_bitdepth = int(project.export.bounce_bitdepth)
+        self.bounce_sample_format = str(project.export.bounce_sample_format)
+        self.bounce_dither = bool(project.export.bounce_dither)
+        self.rec_bitdepth = int(project.export.rec_bitdepth)
+        self.rec_sample_format = str(project.export.rec_sample_format)
+        if hasattr(self, "nameBox"):
+            self.nameBox.setText(project.export.mix_name or "")
+        if hasattr(self, "_refresh_export_fmt_cb"):
+            self._refresh_export_fmt_cb()
+        if hasattr(self, "_refresh_rec_fmt_cb"):
+            self._refresh_rec_fmt_cb()
+
+        # Master controls
+        self._apply_master_vol_ui(linear_to_db(master_gain))
+        self._apply_master_limiter_ui(lim_enabled)
+
+        # Per-channel controls, appearance, FX slots & waveforms
+        for idx in range(len(self.channel_states)):
+            ch = self.channel_states[idx]
+            snap = ch.snapshot()
+            self._apply_track_name_ui(idx, ch.get_name())
+            self._apply_track_color_ui(idx, ch.get_color())
+            self._apply_channel_vol_ui(idx, linear_to_db(snap.volume))
+            self._apply_channel_pan_ui(idx, snap.pan)
+            self._apply_channel_pad_ui(idx, "solo", snap.solo)
+            self._apply_channel_pad_ui(idx, "mute", snap.mute)
+            self._apply_channel_pad_ui(idx, "polarity", snap.polarity_invert)
+            self._apply_channel_pad_ui(idx, "rec", snap.rec_armed)
+            for fx_key in ("compressor", "chorus", "tremolo", "delay"):
+                fx_en = bool(getattr(snap, f"{fx_key}_enabled", False))
+                self._apply_effect_enabled_ui(idx, fx_key, fx_en, open_popup=False)
+            self._restore_channel_file_ui(idx, snap.filepath)
+
+        # Playhead position
+        pos = max(0.0, float(project.timeline.playhead_sec))
+        with self._seek_lock:
+            self._playhead_sec = pos
+            self._pending_seek_sec = None
+        if hasattr(self, "timeline") and hasattr(self.timeline, "set_position"):
+            self.timeline.set_position(pos)
+
+    def _confirm_unsaved_changes(self):
+        """Prompt to Save / Discard / Cancel when the project has unsaved changes. Returns True to proceed."""
+        stack = getattr(self, "_undo_stack", None)
+        if stack is None or stack.is_clean:
+            return True
+        proj_title = self._project_name or "Untitled"
+        box = QMessageBox(self.root)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Unsaved Changes")
+        box.setText(f"Save changes to '{proj_title}' before continuing?")
+        box.setInformativeText("Your unsaved mixer settings and project changes will be lost if you don't save.")
+        save_btn = box.addButton("Save", QMessageBox.ButtonRole.AcceptRole)
+        discard_btn = box.addButton("Discard", QMessageBox.ButtonRole.DestructiveRole)
+        cancel_btn = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(save_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is cancel_btn or clicked is None:
+            return False
+        if clicked is save_btn:
+            return bool(self.save_project_current())
+        return clicked is discard_btn
+
+    def new_project(self):
+        if self._is_busy():
+            self._show_info("Mixer Busy", "Please stop playback, recording, or bounce first.")
+            return
+        if not self._confirm_unsaved_changes():
+            return
+        default_proj = ProjectModel.create_default(name="Untitled", num_tracks=4, sample_rate=44100)
+        self._project_path = None
+        self.import_project_model(default_proj)
+        self._undo_stack.clear()
+        self._set_status("New project created")
+
+    def save_project_current(self):
+        if self._is_busy():
+            self._show_info("Mixer Busy", "Please stop playback, recording, or bounce before saving.")
+            return False
+        if not self._project_path:
+            return self.save_project_as()
+        try:
+            proj = self.export_project_model()
+            saved = save_project(proj, self._project_path, create_backup=True)
+            self._project_path = saved
+            self._project_name = proj.name
+            self._record_recent_project(saved)
+            self._undo_stack.set_clean()
+            self._set_status(f"Saved project: {os.path.basename(saved)}")
+            return True
+        except Exception as exc:
+            self._show_error("Save Project Error", f"Could not save project:\n{exc}")
+            return False
+
+    def save_project_as(self):
+        if self._is_busy():
+            self._show_info("Mixer Busy", "Please stop playback, recording, or bounce before saving.")
+            return False
+        default_dir = os.path.dirname(self._project_path) if self._project_path else BASE_DIR
+        default_name = (self._project_name or "Untitled") + PROJECT_EXTENSION
+        dest, _ = QFileDialog.getSaveFileName(
+            self.root,
+            "Save Mini-DAW Project",
+            os.path.join(default_dir, default_name),
+            f"Mini-DAW Project (*{PROJECT_EXTENSION})",
+        )
+        if not dest:
+            return False
+        if not dest.lower().endswith(PROJECT_EXTENSION):
+            dest += PROJECT_EXTENSION
+        try:
+            proj = self.export_project_model()
+            stem = os.path.splitext(os.path.basename(dest))[0].strip()
+            if stem:
+                proj.name = stem
+            saved = save_project(proj, dest, create_backup=True)
+            self._project_path = saved
+            self._project_name = proj.name
+            self._record_recent_project(saved)
+            self._undo_stack.set_clean()
+            self._set_status(f"Saved project: {os.path.basename(saved)}")
+            return True
+        except Exception as exc:
+            self._show_error("Save Project Error", f"Could not save project:\n{exc}")
+            return False
+
+    def open_project(self):
+        if self._is_busy():
+            self._show_info("Mixer Busy", "Please stop playback, recording, or bounce before opening a project.")
+            return
+        start_dir = os.path.dirname(self._project_path) if self._project_path else BASE_DIR
+        filepath, _ = QFileDialog.getOpenFileName(
+            self.root,
+            "Open Mini-DAW Project",
+            start_dir,
+            f"Mini-DAW Project (*{PROJECT_EXTENSION});;All files (*.*)",
+        )
+        if not filepath:
+            return
+        self.open_project_path(filepath)
+
+    def open_project_path(self, filepath):
+        if self._is_busy():
+            self._show_info("Mixer Busy", "Please stop playback, recording, or bounce before opening a project.")
+            return False
+        if not self._confirm_unsaved_changes():
+            return False
+        try:
+            proj, missing = load_project(filepath)
+        except Exception as exc:
+            self._show_error("Open Project Error", f"Could not open project:\n{exc}")
+            return False
+
+        relinked = {}
+        if missing:
+            dlg = MissingAudioDialog(
+                missing, default_dir=os.path.dirname(os.path.abspath(filepath)), parent=self.root
+            )
+            if dlg.exec() != dlg.DialogCode.Accepted:
+                return False
+            relinked = dlg.relinked_paths()
+
+        self._project_path = os.path.abspath(filepath)
+        self.import_project_model(proj, resolved_paths=relinked if relinked else None)
+        self._record_recent_project(self._project_path)
+        self._undo_stack.clear()
+        if relinked:
+            self._undo_stack.mark_dirty()
+        self._set_status(f"Opened project: {os.path.basename(self._project_path)}")
+        return True
+
+    def collect_project_audio(self):
+        if self._is_busy():
+            self._show_info("Mixer Busy", "Please stop playback, recording, or bounce first.")
+            return
+        if not self._project_path:
+            if not self.save_project_as():
+                return
+        try:
+            proj = self.export_project_model()
+            res = collect_all_audio(proj, self._project_path)
+            for ch_idx, new_path in res["relinked_paths"].items():
+                self.channel_states[ch_idx].set_filepath(new_path)
+                if ch_idx < len(self._ch_widgets):
+                    self._ch_widgets[ch_idx]["file_well"].file_btn.setToolTip(new_path)
+            self._undo_stack.set_clean()
+            msg = (
+                f"Collected audio into:\n{res['audio_dir']}\n\n"
+                f"Copied: {res['copied']} file(s)\n"
+                f"Already in project: {res['already_collected']} file(s)"
+            )
+            if res["missing"]:
+                msg += f"\nMissing: {len(res['missing'])} file(s)"
+            self._set_status(f"Collected {res['copied']} audio file(s) into project")
+            self._show_info("Collect All Audio Complete", msg)
+        except Exception as exc:
+            self._show_error("Collect All Audio Error", f"Could not collect project audio:\n{exc}")
+
+    def _on_autosave_tick(self):
+        if self._closing or self._is_busy():
+            return
+        stack = getattr(self, "_undo_stack", None)
+        if stack is None or stack.is_clean:
+            return
+        try:
+            proj = self.export_project_model()
+            write_autosave(proj, BASE_DIR, project_path=self._project_path)
+        except Exception as exc:
+            print(f"Autosave skipped: {exc}")
 
     # ---------- Playback (Multithreaded) ----------
 
@@ -2826,6 +3723,8 @@ class Window:
                         path = self.channel_states[idx].get_filepath()
                         if path:
                             self._load_channel_waveform_async(idx, path)
+                    if hasattr(self, "_undo_stack"):
+                        self._ui_call(self._undo_stack.mark_dirty)
                     drop_note = ""
                     if input_overflows > 0:
                         drop_lbl = "input drop" if input_overflows == 1 else "input drops"
@@ -3259,6 +4158,8 @@ class Window:
             self._shutdown_progress_dlg.close()
             self._shutdown_progress_dlg = None
         self._set_name_focus_filter(False)
+        if hasattr(self, "_autosave_timer") and self._autosave_timer is not None:
+            self._autosave_timer.stop()
         self._meter_timer.stop()
         self._ui_bridge.shutdown()
         self._stop_event.set()
@@ -3280,6 +4181,9 @@ class Window:
     def on_close(self):
         if self._begin_async_close_if_recording():
             return
+        if not self._confirm_unsaved_changes():
+            return
+        self.root._close_handled = True
         self._shutdown_resources()
         self.root.close()
 

@@ -154,6 +154,10 @@ class EffectDialogBase(QDialog):
 
         super().__init__(parent)
         self.on_close_callback = on_close
+        self._on_params_changed = None
+        self._param_bindings = []
+        self._syncing_ui = False
+        self._pre_reset_params = None
         self._is_open = True
         self._bg_well = bg_well
         self._accent = accent
@@ -260,6 +264,7 @@ class EffectDialogBase(QDialog):
         self.reset_btn.setObjectName("btnReset")
         self.reset_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.reset_btn.pressed.connect(self._capture_pre_reset_params)
 
         self.close_btn = QPushButton("Close", self._body)
         self.close_btn.setObjectName("btnClose")
@@ -317,13 +322,44 @@ class EffectDialogBase(QDialog):
         val_lbl.setText(formatter(slider.value_float()))
 
         def _handle(val):
+            if self._syncing_ui:
+                val_lbl.setText(formatter(val))
+                return
+            proc = getattr(self, "processor", None)
+            old_params = proc.get_params() if proc is not None and hasattr(proc, "get_params") else None
             on_change(val)
             val_lbl.setText(formatter(val))
+            new_params = proc.get_params() if proc is not None and hasattr(proc, "get_params") else None
+            if self._on_params_changed is not None and old_params != new_params:
+                self._on_params_changed(old_params, new_params)
 
         slider.floatValueChanged.connect(_handle)
+        self._param_bindings.append((slider, val_lbl, formatter))
         block.addWidget(slider)
         self._params_layout.addLayout(block)
         return slider, val_lbl
+
+    def set_on_params_changed(self, callback):
+        """Attach a `(old_params_tuple, new_params_tuple) -> None` hook for undo/dirty tracking."""
+        self._on_params_changed = callback
+
+    def sync_from_processor(self):
+        """Refresh all slider positions and readouts silently from `self.processor.get_params()`."""
+        proc = getattr(self, "processor", None)
+        if proc is None or not hasattr(proc, "get_params"):
+            return
+        params = proc.get_params()
+        if len(params) != len(self._param_bindings):
+            return
+        self._syncing_ui = True
+        try:
+            for val, (slider, val_lbl, formatter) in zip(params, self._param_bindings):
+                slider.blockSignals(True)
+                slider.set_value_float(val)
+                slider.blockSignals(False)
+                val_lbl.setText(formatter(slider.value_float()))
+        finally:
+            self._syncing_ui = False
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Space and not self._standalone:
@@ -334,7 +370,24 @@ class EffectDialogBase(QDialog):
                 return
         super().keyPressEvent(event)
 
+    def _capture_pre_reset_params(self):
+        proc = getattr(self, "processor", None)
+        self._pre_reset_params = (
+            proc.get_params() if proc is not None and hasattr(proc, "get_params") else None
+        )
+
+    def _emit_post_reset_params(self):
+        proc = getattr(self, "processor", None)
+        old_p = self._pre_reset_params
+        self._pre_reset_params = None
+        if proc is None or old_p is None or self._on_params_changed is None:
+            return
+        new_p = proc.get_params()
+        if new_p != old_p:
+            self._on_params_changed(old_p, new_p)
+
     def finalize_and_show(self):
+        self.reset_btn.clicked.connect(self._emit_post_reset_params)
         self.adjustSize()
         self.setFixedHeight(self.sizeHint().height())
         if not self._standalone:

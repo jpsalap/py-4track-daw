@@ -8,6 +8,7 @@ from Delay import DelayProcessor
 from Tremolo import TremoloProcessor
 
 MIN_FADER_DB = -60.0
+DEFAULT_TRACK_COLORS = ("#4da3ff", "#48d18a", "#f5c542", "#a375ff")
 
 
 def db_to_linear(db):
@@ -49,6 +50,8 @@ class ChannelState:
     def __init__(self, index):
         self.index = index
         self._lock = threading.Lock()
+        self._name = f"Channel {index}"
+        self._color = DEFAULT_TRACK_COLORS[(max(1, int(index)) - 1) % len(DEFAULT_TRACK_COLORS)]
         self._filepath = None
         self._volume = 1.0  # 0.0 dB unity gain
         self._pan = 0.5
@@ -66,6 +69,31 @@ class ChannelState:
         self.tremolo = TremoloProcessor()
         self.chorus = ChorusProcessor()
         self.compressor = CompressorProcessor()
+
+    def set_name(self, name):
+        clean = str(name or "").strip()
+        if not clean:
+            clean = f"Channel {self.index}"
+        with self._lock:
+            self._name = clean
+
+    def get_name(self):
+        with self._lock:
+            return self._name
+
+    def set_color(self, color_hex):
+        val = str(color_hex or "").strip()
+        if len(val) == 7 and val.startswith("#"):
+            try:
+                int(val[1:], 16)
+            except ValueError:
+                return
+            with self._lock:
+                self._color = val.lower()
+
+    def get_color(self):
+        with self._lock:
+            return self._color
 
     def set_filepath(self, path):
         with self._lock:

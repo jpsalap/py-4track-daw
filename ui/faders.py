@@ -227,6 +227,10 @@ class DawFader(QSlider):
         self._slot_border = QColor(theme.get("border", "#2c465e"))
         self.update()
 
+    def set_accent_color(self, accent_color):
+        self._accent = QColor(accent_color)
+        self.update()
+
     def paintEvent(self, _event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -613,6 +617,9 @@ class FaderWithScale(QWidget):
     def set_theme(self, theme):
         self.fader.set_theme(theme)
         self._ticks.update()
+
+    def set_accent_color(self, accent_color):
+        self.fader.set_accent_color(accent_color)
 
 
 class PanSlider(QSlider):

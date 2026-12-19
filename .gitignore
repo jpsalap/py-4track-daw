@@ -7,4 +7,5 @@ venv/
 *.wav
 build/
 dist/
+Backups/
 web/wasm/minidaw_dsp.wasm

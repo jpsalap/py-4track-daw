@@ -73,6 +73,8 @@ class _TimelineCanvas(QWidget):
         self._tracks = [None, None, None, None]
         self._track_details = [None, None, None, None]  # (bins, start_sec, end_sec) for zoomed high-res slice
         self._audible = [True, True, True, True]
+        self._track_names = ["CH 1", "CH 2", "CH 3", "CH 4"]
+        self._track_themes = list(self.TRACK_THEMES)
 
         self._rec_armed = []
         self._rec_peaks = []
@@ -134,6 +136,35 @@ class _TimelineCanvas(QWidget):
         if end_sec > start_sec:
             target_bins = max(400, int(self._lane_span() * 1.25))
             self.detailRequested.emit(start_sec, end_sec, target_bins)
+
+    @staticmethod
+    def _derive_track_theme(hex_color):
+        c = QColor(hex_color)
+        if not c.isValid():
+            return _TimelineCanvas.TRACK_THEMES[0]
+        h = c.hslHue()
+        s = c.hslSaturation()
+        clip_bg = QColor.fromHsl(h, min(255, max(40, int(s * 0.55))), 38)
+        hdr_bg = QColor.fromHsl(h, min(255, max(50, int(s * 0.65))), 56)
+        peak_fill = QColor.fromHsl(h, min(255, max(80, int(s * 0.80))), 122)
+        rms_fill = QColor.fromHsl(h, min(255, max(90, s)), 186)
+        return (c.name(), clip_bg.name(), hdr_bg.name(), peak_fill.name(), rms_fill.name())
+
+    def set_track_name(self, channel_idx, name):
+        if 0 <= channel_idx < 4:
+            clean = str(name or "").strip()
+            default_full = f"Channel {channel_idx + 1}"
+            display = f"CH {channel_idx + 1}" if (not clean or clean.lower() == default_full.lower()) else clean
+            if self._track_names[channel_idx] != display:
+                self._track_names[channel_idx] = display
+                self.invalidate_cache()
+
+    def set_track_color(self, channel_idx, hex_color):
+        if 0 <= channel_idx < 4:
+            new_theme = self._derive_track_theme(hex_color)
+            if self._track_themes[channel_idx] != new_theme:
+                self._track_themes[channel_idx] = new_theme
+                self.invalidate_cache()
 
     def set_theme(self, theme):
         self._tl_canvas_bg = theme.get("tl_canvas_bg", "#0e1822")
@@ -436,7 +467,7 @@ class _TimelineCanvas(QWidget):
             y1 = y0 + lane_h
             mid_y = (y0 + y1) * 0.5
             is_aud = self._audible[ch]
-            base_stripe = QColor(self.TRACK_THEMES[ch][0])
+            base_stripe = QColor(self._track_themes[ch][0])
 
             lane_bg = QColor(self._tl_lane_even) if ch % 2 == 0 else QColor(self._tl_lane_odd)
             if self._drop_hover_ch == ch:
@@ -453,7 +484,11 @@ class _TimelineCanvas(QWidget):
 
             p.setFont(hdr_font)
             p.setPen(QColor("#d4e5f5") if is_aud else QColor("#6f869c"))
-            p.drawText(QRectF(6.0, y0, self.HEADER_W - 8.0, lane_h), Qt.AlignmentFlag.AlignCenter, f"CH {ch + 1}")
+            hdr_fm = QFontMetrics(hdr_font)
+            elided_hdr = hdr_fm.elidedText(
+                self._track_names[ch], Qt.TextElideMode.ElideRight, int(self.HEADER_W - 10)
+            )
+            p.drawText(QRectF(6.0, y0, self.HEADER_W - 8.0, lane_h), Qt.AlignmentFlag.AlignCenter, elided_hdr)
 
             p.setPen(QPen(QColor(self._tl_grid), 1.0))
             p.drawLine(QPointF(self.HEADER_W, mid_y), QPointF(w - self.PAD_RIGHT, mid_y))
@@ -516,7 +551,7 @@ class _TimelineCanvas(QWidget):
 
                 is_aud = self._audible[ch]
                 stripe_c, clip_bg_c, hdr_bg_c, peak_c, rms_c = (
-                    self.TRACK_THEMES[ch] if is_aud else self.DIM_THEME
+                    self._track_themes[ch] if is_aud else self.DIM_THEME
                 )
 
                 clip_rect = QRectF(x_start, cy0, max(6.0, x_end - x_start), cy1 - cy0)
@@ -1022,6 +1057,35 @@ class WaveformTimeline(QFrame):
             """
         )
 
+    @staticmethod
+    def _derive_track_theme(hex_color):
+        c = QColor(hex_color)
+        if not c.isValid():
+            return _TimelineCanvas.TRACK_THEMES[0]
+        h = c.hslHue()
+        s = c.hslSaturation()
+        clip_bg = QColor.fromHsl(h, min(255, max(40, int(s * 0.55))), 38)
+        hdr_bg = QColor.fromHsl(h, min(255, max(50, int(s * 0.65))), 56)
+        peak_fill = QColor.fromHsl(h, min(255, max(80, int(s * 0.80))), 122)
+        rms_fill = QColor.fromHsl(h, min(255, max(90, s)), 186)
+        return (c.name(), clip_bg.name(), hdr_bg.name(), peak_fill.name(), rms_fill.name())
+
+    def set_track_name(self, channel_idx, name):
+        if 0 <= channel_idx < 4:
+            clean = str(name or "").strip()
+            default_full = f"Channel {channel_idx + 1}"
+            display = f"CH {channel_idx + 1}" if (not clean or clean.lower() == default_full.lower()) else clean
+            if self._track_names[channel_idx] != display:
+                self._track_names[channel_idx] = display
+                self.invalidate_cache()
+
+    def set_track_color(self, channel_idx, hex_color):
+        if 0 <= channel_idx < 4:
+            new_theme = self._derive_track_theme(hex_color)
+            if self._track_themes[channel_idx] != new_theme:
+                self._track_themes[channel_idx] = new_theme
+                self.invalidate_cache()
+
     def set_theme(self, theme):
         self._apply_frame_theme(
             frame_bg=theme.get("tl_frame_bg", "#182836"),
@@ -1114,6 +1178,12 @@ class WaveformTimeline(QFrame):
         if new_flags != self.canvas._audible:
             self.canvas._audible = new_flags
             self.canvas.invalidate_cache()
+
+    def set_track_name(self, channel_idx, name):
+        self.canvas.set_track_name(channel_idx, name)
+
+    def set_track_color(self, channel_idx, hex_color):
+        self.canvas.set_track_color(channel_idx, hex_color)
 
     def set_duration(self, duration_sec):
         old_dur = self.canvas._duration
