@@ -32,11 +32,13 @@ from engine.tails import (
     _estimate_effect_tail_frames,
 )
 from engine.transport import (
+    OverdubMonitor,
     PrefetchChannelReaders,
     TailTracker,
     build_channel_readers,
     close_channel_handles,
     compute_input_meters,
+    is_input_overflow_error,
     open_channel_handles,
     read_channel_chunks,
 )
@@ -46,6 +48,7 @@ __all__ = [
     "ChannelState",
     "MixBufferPool",
     "MixGainSmoother",
+    "OverdubMonitor",
     "PrefetchChannelReaders",
     "RECOVERY_ARCHIVE_DIR",
     "RECOVERY_PREFIX",
@@ -64,6 +67,7 @@ __all__ = [
     "default_recovered_save_path",
     "extract_waveform_peaks",
     "find_recoverable_recordings",
+    "is_input_overflow_error",
     "is_reserved_recovery_filename",
     "list_audio_devices",
     "mix_stereo_chunk",

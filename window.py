@@ -180,6 +180,7 @@ from engine import (
     ChannelState,
     MixBufferPool,
     MixGainSmoother,
+    OverdubMonitor,
     PrefetchChannelReaders,
     RECOVERY_ARCHIVE_DIR,
     RECOVERY_PREFIX,
@@ -197,6 +198,7 @@ from engine import (
     default_recovered_save_path,
     extract_waveform_peaks,
     find_recoverable_recordings,
+    is_input_overflow_error,
     is_reserved_recovery_filename,
     list_audio_devices,
     mix_stereo_chunk,
@@ -1726,24 +1728,33 @@ class Window:
                     return dev["index"]
         return None
 
-    def _open_output_stream(self, pa, preferred_rate):
+    def _open_output_stream(self, pa, preferred_rate, frames_per_buffer=None):
         """Open stereo PyAudio output stream preferring paFloat32, falling back to paInt16."""
+        buf_size = int(self.buffer if frames_per_buffer is None else frames_per_buffer)
         return open_output_stream(
             pa,
             preferred_rate,
-            frames_per_buffer=self.buffer,
+            frames_per_buffer=buf_size,
             device_index=self._resolve_device_index(pa, "output"),
             pa_module=pyaudio,
         )
 
-    def _open_input_stream(self, pa, preferred_rate, target_bitdepth=16, target_sample_format="pcm"):
+    def _open_input_stream(
+        self,
+        pa,
+        preferred_rate,
+        target_bitdepth=16,
+        target_sample_format="pcm",
+        frames_per_buffer=None,
+    ):
         """Open mono PyAudio input stream (prefers paFloat32 for 24-bit/32f capture, paInt16 fallback)."""
+        buf_size = int(self.buffer if frames_per_buffer is None else frames_per_buffer)
         return open_input_stream(
             pa,
             preferred_rate,
             target_bitdepth=target_bitdepth,
             target_sample_format=target_sample_format,
-            frames_per_buffer=self.buffer,
+            frames_per_buffer=buf_size,
             device_index=self._resolve_device_index(pa, "input"),
             pa_module=pyaudio,
         )
@@ -2291,18 +2302,19 @@ class Window:
 
         try:
             print("Now playing...")
+            session_buffer = int(self.buffer)
             wav_handles, session_rate = open_channel_handles(
                 self.channel_states, default_rate=self.rate
             )
 
             pa = pyaudio.PyAudio()
             stream, session_rate, out_fmt, out_frame_bytes = self._open_output_stream(
-                pa, session_rate
+                pa, session_rate, frames_per_buffer=session_buffer
             )
             readers = build_channel_readers(wav_handles, session_rate)
-            prefetch = PrefetchChannelReaders(readers, self.buffer, stop_event=self._stop_event)
+            prefetch = PrefetchChannelReaders(readers, session_buffer, stop_event=self._stop_event)
             tail = TailTracker()
-            buffer_pool = MixBufferPool(self.buffer)
+            buffer_pool = MixBufferPool(session_buffer)
             gain_smoother = MixGainSmoother()
 
             def _apply_seek(target_sec):
@@ -2384,10 +2396,10 @@ class Window:
 
                 if not any_data:
                     if not tail.in_tail:
-                        if not tail.begin(snapshots, session_rate, self.buffer, master_gain=master_gain):
+                        if not tail.begin(snapshots, session_rate, session_buffer, master_gain=master_gain):
                             print("Audio ended")
                             break
-                    tail_chunk_len = tail.next_chunk_len(self.buffer)
+                    tail_chunk_len = tail.next_chunk_len(session_buffer)
                     if tail_chunk_len <= 0:
                         print("Audio ended")
                         break
@@ -2575,11 +2587,15 @@ class Window:
         pa = None
         in_stream = None
         out_stream = None
+        overdub_monitor = None
         wav_handles = [None] * 4
         readers = [None] * 4
         recorder = None
+        input_overflows = 0
+        monitor_underruns = 0
 
         try:
+            session_buffer = int(self.buffer)
             rec_sfmt = "float" if rec_sample_format == "float" else "pcm"
             rec_bd = 32 if rec_sfmt == "float" else (24 if int(rec_bitdepth) == 24 else 16)
             rec_tag = "32f" if rec_sfmt == "float" else f"{rec_bd}-bit"
@@ -2587,15 +2603,25 @@ class Window:
             session_rate = self.rate
             pa = pyaudio.PyAudio()
             in_stream, session_rate, cap_fmt, in_frame_bytes = self._open_input_stream(
-                pa, session_rate, rec_bd, rec_sfmt
+                pa, session_rate, rec_bd, rec_sfmt, frames_per_buffer=session_buffer
             )
             recorder = StreamingWavRecorder(
                 BASE_DIR, session_rate, cap_fmt, rec_bd, rec_sfmt
             )
 
-            wav_handles, _od_rate = open_channel_handles(
-                self.channel_states, skip_indices=armed_indices, default_rate=session_rate
-            )
+            monitor_lost = False
+            last_ui_update = 0.0
+            try:
+                wav_handles, _od_rate = open_channel_handles(
+                    self.channel_states, skip_indices=armed_indices, default_rate=session_rate
+                )
+            except Exception as open_exc:
+                print(f"Overdub backing track unavailable, recording without playback: {open_exc}")
+                wav_handles = [None] * 4
+                monitor_lost = True
+                self._set_status("Monitoring unavailable — recording continues")
+                last_ui_update = time.monotonic()
+
             has_overdub = any(wf is not None for wf in wav_handles)
 
             overdub_out_fmt = "pcm"
@@ -2604,27 +2630,58 @@ class Window:
                 out_stream, overdub_out_fmt, overdub_rate, last_od_exc = open_overdub_output_stream(
                     pa,
                     session_rate,
-                    frames_per_buffer=self.buffer,
+                    frames_per_buffer=session_buffer,
                     device_index=self._resolve_device_index(pa, "output"),
                     pa_module=pyaudio,
                 )
                 if out_stream is None:
                     print(f"Overdub monitor unavailable, recording without playback: {last_od_exc}")
                 else:
-                    readers = build_channel_readers(wav_handles, overdub_rate)
+                    try:
+                        readers = build_channel_readers(wav_handles, overdub_rate)
+                    except Exception as rdr_exc:
+                        print(f"Overdub reader setup failed, recording without playback: {rdr_exc}")
+                        try:
+                            out_stream.stop_stream()
+                            out_stream.close()
+                        except Exception:
+                            pass
+                        out_stream = None
+                        monitor_lost = True
+                        self._set_status("Monitoring unavailable — recording continues")
+                        last_ui_update = time.monotonic()
+                    else:
+                        def _on_monitor_lost(_exc):
+                            nonlocal monitor_lost, last_ui_update
+                            monitor_lost = True
+                            self._set_status("Monitoring unavailable — recording continues")
+                            last_ui_update = time.monotonic()
+
+                        def _get_active_limiter():
+                            return (
+                                self._master_limiter
+                                if self._get_master_limiter_enabled()
+                                and hasattr(self, "_master_limiter")
+                                else None
+                            )
+
+                        overdub_monitor = OverdubMonitor(
+                            readers=readers,
+                            out_stream=out_stream,
+                            out_fmt=overdub_out_fmt,
+                            overdub_rate=overdub_rate,
+                            buffer_size=session_buffer,
+                            channel_states=self.channel_states,
+                            armed_indices=armed_indices,
+                            get_master_volume=self._get_master_volume,
+                            get_master_limiter=_get_active_limiter,
+                            on_monitor_lost=_on_monitor_lost,
+                        )
+                        # Ownership of out_stream transferred to OverdubMonitor
+                        out_stream = None
 
             frames_recorded = 0
-            od_frames_written = 0
-            monitor_lost = False
-            last_ui_update = 0.0
-            overdub_tail = TailTracker()
-            buffer_pool = MixBufferPool(self.buffer)
-            overdub_smoother = MixGainSmoother()
-            armed_set = set(armed_indices)
-            chunk_levels = [0.0, 0.0, 0.0, 0.0]
-            master_levels = [0.0, 0.0]
-            chunk_true_peaks = [0.0, 0.0, 0.0, 0.0]
-            master_true_peaks = [0.0, 0.0]
+            od_frames_scheduled = 0
 
             with self._rec_wave_lock:
                 self._rec_wave_armed = list(armed_indices)
@@ -2636,110 +2693,51 @@ class Window:
                 self._rec_wave_active = True
 
             while not self._stop_event.is_set():
-                raw_in = in_stream.read(self.buffer, exception_on_overflow=False)
+                try:
+                    raw_in = in_stream.read(session_buffer, exception_on_overflow=True)
+                except OSError as read_exc:
+                    if is_input_overflow_error(read_exc, pyaudio):
+                        input_overflows += 1
+                        print(
+                            f"Warning: microphone input overflow detected "
+                            f"(count={input_overflows}): {read_exc}"
+                        )
+                        elapsed = int(frames_recorded / float(session_rate))
+                        drop_lbl = "input drop" if input_overflows == 1 else "input drops"
+                        self._set_status(
+                            f"Recording {format_timecode(elapsed)} ({input_overflows} {drop_lbl})"
+                        )
+                        last_ui_update = time.monotonic()
+                        if self._stop_event.is_set():
+                            break
+                        raw_in = in_stream.read(session_buffer, exception_on_overflow=False)
+                    else:
+                        raise
+
                 recorder.write(raw_in)
-                frames_recorded += len(raw_in) // in_frame_bytes
+                captured_frames = len(raw_in) // in_frame_bytes
+                frames_recorded += captured_frames
                 in_vu, in_pk = compute_input_meters(raw_in, cap_fmt)
 
-                for i in range(4):
-                    chunk_levels[i] = 0.0
-                    chunk_true_peaks[i] = 0.0
-                master_levels[0] = 0.0
-                master_levels[1] = 0.0
-                master_true_peaks[0] = 0.0
-                master_true_peaks[1] = 0.0
-
-                if out_stream is not None:
+                if overdub_monitor is not None and overdub_monitor.active and captured_frames > 0:
                     if overdub_rate == session_rate:
-                        od_block = self.buffer
+                        od_block = captured_frames
                     else:
                         target_od = int(round(frames_recorded * overdub_rate / float(session_rate)))
-                        od_block = max(1, target_od - od_frames_written)
-                    chunks, any_data = read_channel_chunks(readers, od_block)
+                        od_block = max(0, target_od - od_frames_scheduled)
+                    if od_block > 0:
+                        overdub_monitor.submit(od_block)
+                        od_frames_scheduled += od_block
 
-                    raw_snaps = [ch.snapshot() for ch in self.channel_states]
-                    # Mask armed channels so Solo on an armed channel never silences backing tracks
-                    snapshots = [
-                        s._replace(solo=False, mute=True, filepath=None) if idx in armed_set else s
-                        for idx, s in enumerate(raw_snaps)
-                    ]
-                    master_gain = self._get_master_volume()
-
-                    close_overdub = False
-                    if not any_data:
-                        if not overdub_tail.in_tail:
-                            if not overdub_tail.begin(
-                                snapshots, overdub_rate, od_block, master_gain=master_gain
-                            ):
-                                close_overdub = True
-                        if not close_overdub:
-                            tail_len = overdub_tail.next_chunk_len(od_block)
-                            tail_indices = _audible_tail_indices(snapshots, master_gain)
-                            if tail_len <= 0 or not tail_indices:
-                                close_overdub = True
-                            else:
-                                zero_chunk = buffer_pool.get_zero_chunk(tail_len)
-                                for idx in tail_indices:
-                                    chunks[idx] = zero_chunk
-
-                    if not close_overdub:
-                        active_limiter = (
-                            self._master_limiter
-                            if self._get_master_limiter_enabled() and hasattr(self, "_master_limiter")
-                            else None
-                        )
-                        pcm_bytes = mix_stereo_chunk(
-                            chunks,
-                            snapshots,
-                            overdub_rate,
-                            out_levels=chunk_levels,
-                            master_gain=master_gain,
-                            out_master_levels=master_levels,
-                            out_peaks=chunk_true_peaks,
-                            out_master_peaks=master_true_peaks,
-                            master_limiter=active_limiter,
-                            out_format=overdub_out_fmt,
-                            clamp_float=True,
-                            buffer_pool=buffer_pool,
-                            gain_smoother=overdub_smoother,
-                        )
-                        if pcm_bytes:
-                            try:
-                                out_stream.write(pcm_bytes)
-                            except OSError as mon_exc:
-                                print(f"Overdub monitor failed, continuing recording: {mon_exc}")
-                                try:
-                                    out_stream.stop_stream()
-                                    out_stream.close()
-                                except Exception:
-                                    pass
-                                out_stream = None
-                                monitor_lost = True
-                                for i in range(4):
-                                    chunk_levels[i] = 0.0
-                                    chunk_true_peaks[i] = 0.0
-                                master_levels[0] = 0.0
-                                master_levels[1] = 0.0
-                                master_true_peaks[0] = 0.0
-                                master_true_peaks[1] = 0.0
-                                self._set_status("Monitoring unavailable — recording continues")
-                                last_ui_update = time.monotonic()
-                            else:
-                                od_frame_bytes = 8 if overdub_out_fmt == "float32" else 4
-                                block_frames = len(pcm_bytes) // od_frame_bytes
-                                od_frames_written += block_frames
-                                if overdub_tail.should_stop_after_block(
-                                    master_true_peaks[0], master_true_peaks[1], block_frames
-                                ):
-                                    close_overdub = True
-
-                    if close_overdub and out_stream is not None:
-                        try:
-                            out_stream.stop_stream()
-                            out_stream.close()
-                        except Exception:
-                            pass
-                        out_stream = None
+                if overdub_monitor is not None:
+                    chunk_levels, master_levels, chunk_true_peaks, master_true_peaks = (
+                        overdub_monitor.get_meters()
+                    )
+                else:
+                    chunk_levels = [0.0, 0.0, 0.0, 0.0]
+                    master_levels = [0.0, 0.0]
+                    chunk_true_peaks = [0.0, 0.0, 0.0, 0.0]
+                    master_true_peaks = [0.0, 0.0]
 
                 for idx in armed_indices:
                     chunk_levels[idx] = in_vu
@@ -2773,9 +2771,26 @@ class Window:
                 now = time.monotonic()
                 if now - last_ui_update >= 0.25:
                     elapsed = int(frames_recorded / float(session_rate))
-                    suffix = " (monitor off)" if monitor_lost else ""
+                    is_mon_lost = monitor_lost or (
+                        overdub_monitor is not None and overdub_monitor.monitor_lost
+                    )
+                    tags = []
+                    if is_mon_lost:
+                        tags.append("monitor off")
+                    if input_overflows > 0:
+                        drop_lbl = "input drop" if input_overflows == 1 else "input drops"
+                        tags.append(f"{input_overflows} {drop_lbl}")
+                    suffix = f" ({', '.join(tags)})" if tags else ""
                     self._set_status(f"Recording {format_timecode(elapsed)}{suffix}")
                     last_ui_update = now
+
+            if overdub_monitor is not None:
+                overdub_monitor.close()
+                monitor_underruns = overdub_monitor.underruns
+                overdub_monitor = None
+
+            self._last_rec_overflows = input_overflows
+            self._last_monitor_underruns = monitor_underruns
 
             if frames_recorded == 0:
                 if recorder is not None:
@@ -2811,7 +2826,11 @@ class Window:
                         path = self.channel_states[idx].get_filepath()
                         if path:
                             self._load_channel_waveform_async(idx, path)
-                    self._set_status(f"Saved: {', '.join(saved_files)}")
+                    drop_note = ""
+                    if input_overflows > 0:
+                        drop_lbl = "input drop" if input_overflows == 1 else "input drops"
+                        drop_note = f" ({input_overflows} {drop_lbl} detected)"
+                    self._set_status(f"Saved: {', '.join(saved_files)}{drop_note}")
 
         except Exception as exc:
             recovery_path = None
@@ -2838,6 +2857,15 @@ class Window:
                     f"An error occurred while recording:\n{exc}",
                 )
         finally:
+            if overdub_monitor is not None:
+                try:
+                    overdub_monitor.close()
+                    monitor_underruns = overdub_monitor.underruns
+                except Exception:
+                    pass
+                overdub_monitor = None
+            self._last_rec_overflows = input_overflows
+            self._last_monitor_underruns = monitor_underruns
             if recorder is not None:
                 try:
                     recorder.abort()
